@@ -54,7 +54,7 @@ fun AddToPlaylistSheet(
     onSelectPlaylist: (String, String) -> Unit,
     onNavigateToLogin: () -> Unit = {},
 ) {
-    ModalBottomSheet(
+    KATubeModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),

@@ -35,9 +35,10 @@ object NetworkModule {
         return OkHttpClient.Builder()
             .connectionPool(connectionPool)
             .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+            .pingInterval(15, TimeUnit.SECONDS)
             .dispatcher(dispatcher)
             .cache(cache)
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
@@ -53,20 +54,22 @@ object NetworkModule {
     @Singleton
     @javax.inject.Named("streamingClient")
     fun provideStreamingOkHttpClient(): OkHttpClient {
-        val connectionPool = okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES)
+        // Pool koneksi ringkas (45 detik keep-alive) agar tetap responsif & stabil di burst HD/4K
+        val connectionPool = okhttp3.ConnectionPool(10, 45, TimeUnit.SECONDS)
         val dispatcher = okhttp3.Dispatcher().apply {
             maxRequests = 64
-            maxRequestsPerHost = 16
+            maxRequestsPerHost = 20
         }
         return OkHttpClient.Builder()
             .connectionPool(connectionPool)
             .dispatcher(dispatcher)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            // Gunakan HTTP/1.1 khusus untuk streaming media GoogleVideo (YouTube).
-            // HTTP/1.1 membuka koneksi TCP terpisah dan independen untuk stream video dan stream audio,
-            // menghindari throttling multiplexing dan stall flow-control (WINDOW_UPDATE) pada googlevideo.com.
+            // Gunakan HTTP/1.1 khusus streaming GoogleVideo (sama seperti Android HttpURLConnection / DefaultHttpDataSource):
+            // - Memisahkan soket TCP antara Audio & Video (bebas HTTP/2 Head-of-Line blocking)
+            // - Jauh lebih stabil di Android 8 Conscrypt saat perpindahan video berikutnya
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .build()
     }

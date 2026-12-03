@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import id.katube.core.util.TimeAgoUtils
 import id.katube.data.model.VideoItem
+import id.katube.core.util.safeStartActivity
 import id.katube.ui.theme.Gold
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,10 +71,10 @@ fun VideoCard(
     onAddToPlaylist: (VideoItem) -> Unit = {},
     onAddToWatchLater: (VideoItem) -> Unit = {},
     onNotInterested: (VideoItem) -> Unit = {},
+    onChannelClick: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var showBottomSheet by remember { mutableStateOf(false) }
-    val sheetState = rememberModalBottomSheetState()
     val context = LocalContext.current
 
     Column(
@@ -103,6 +104,16 @@ fun VideoCard(
 
             // Badge durasi atau Mix di kanan bawah
             if (video.isMix) {
+                val mixBadgeText = remember(video.playlistId, video.uploadDateText) {
+                    val raw = video.uploadDateText?.trim().orEmpty()
+                    val isStandardPlaylist = video.playlistId?.startsWith("PL", ignoreCase = true) == true
+                    when {
+                        isStandardPlaylist -> raw.ifBlank { "Playlist" }
+                        raw.contains("mix", ignoreCase = true) -> raw
+                        raw.contains("video", ignoreCase = true) -> "Mix • $raw"
+                        else -> "Mix"
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -122,7 +133,7 @@ fun VideoCard(
                         )
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = video.uploadDateText ?: "MIX",
+                            text = mixBadgeText,
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -208,6 +219,12 @@ fun VideoCard(
             val cleanAvatar = remember(video.uploaderAvatarUrl) {
                 CommentUtils.sanitizeImageUrl(video.uploaderAvatarUrl)
             }
+            val channelNavTarget = video.uploaderUrl?.takeIf { it.isNotBlank() }
+            val avatarClickableModifier = if (!video.isMix && onChannelClick != null && channelNavTarget != null) {
+                Modifier.clickable { onChannelClick(channelNavTarget) }
+            } else {
+                Modifier
+            }
             if (!cleanAvatar.isNullOrEmpty()) {
                 AsyncImage(
                     model = cleanAvatar,
@@ -216,7 +233,8 @@ fun VideoCard(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .then(avatarClickableModifier),
                 )
             } else if (video.isMix) {
                 Box(
@@ -238,7 +256,8 @@ fun VideoCard(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .then(avatarClickableModifier),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -256,8 +275,17 @@ fun VideoCard(
             Column(
                 modifier = Modifier.weight(1f),
             ) {
+                val displayTitle = remember(video.title, video.isMix, video.playlistId) {
+                    val t = video.title.trim()
+                    val isPlaylist = video.playlistId?.startsWith("PL", ignoreCase = true) == true
+                    if (video.isMix && !isPlaylist && t.isNotEmpty() && !t.contains("mix", ignoreCase = true)) {
+                        "Mix - $t"
+                    } else {
+                        video.title
+                    }
+                }
                 Text(
-                    text = video.title,
+                    text = displayTitle,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onBackground,
@@ -268,14 +296,34 @@ fun VideoCard(
 
                 Spacer(modifier = Modifier.height(2.dp))
 
-                // Metadata: Channel - Views - Waktu
-                val metaText = remember(video.uploaderName, video.formattedViews, video.uploadDateText) {
-                    val formattedTimeAgo = TimeAgoUtils.format(null, video.uploadDateText)
-                    listOfNotNull(
-                        video.uploaderName.takeIf { it.isNotEmpty() },
-                        video.formattedViews.takeIf { it.isNotEmpty() },
-                        formattedTimeAgo.takeIf { it.isNotEmpty() }
-                    ).joinToString(" • ")
+                // Metadata: Channel - Views - Waktu (khusus Mix: tampilkan keterangan Mix dengan jelas; Live: jumlah penonton aktif)
+                val metaText = remember(video.uploaderName, video.formattedViews, video.viewCount, video.uploadDateText, video.isMix, video.isLive, video.playlistId) {
+                    if (video.isMix) {
+                        val isPlaylist = video.playlistId?.startsWith("PL", ignoreCase = true) == true
+                        val typeLabel = if (isPlaylist) "Playlist" else "Mix"
+                        val channelPart = video.uploaderName.trim()
+                            .takeIf { it.isNotEmpty() && !it.equals("YouTube Mix", ignoreCase = true) }
+                        listOfNotNull(typeLabel, channelPart ?: video.uploaderName.takeIf { it.isNotEmpty() })
+                            .joinToString(" • ")
+                    } else if (video.isLive) {
+                        val viewersPart = if (video.viewCount > 0L) {
+                            video.formattedViews.replace(" x", " menonton")
+                        } else {
+                            ""
+                        }
+                        listOfNotNull(
+                            video.uploaderName.takeIf { it.isNotEmpty() },
+                            viewersPart.takeIf { it.isNotEmpty() },
+                            "Sedang Live",
+                        ).joinToString(" • ")
+                    } else {
+                        val formattedTimeAgo = TimeAgoUtils.format(null, video.uploadDateText)
+                        listOfNotNull(
+                            video.uploaderName.takeIf { it.isNotEmpty() },
+                            video.formattedViews.takeIf { it.isNotEmpty() },
+                            formattedTimeAgo.takeIf { it.isNotEmpty() }
+                        ).joinToString(" • ")
+                    }
                 }
                 Text(
                     text = metaText,
@@ -303,7 +351,8 @@ fun VideoCard(
 
     // Modal Bottom Sheet Opsi Video (Sesuai Referensi PDF Halaman 2)
     if (showBottomSheet) {
-        ModalBottomSheet(
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        KATubeModalBottomSheet(
             onDismissRequest = { showBottomSheet = false },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surface,
@@ -425,7 +474,10 @@ fun VideoCard(
                             putExtra(Intent.EXTRA_TEXT, "${video.title}\nhttps://www.youtube.com/watch?v=${video.id}")
                             type = "text/plain"
                         }
-                        context.startActivity(Intent.createChooser(sendIntent, "Bagikan Video"))
+                        context.safeStartActivity(
+                            Intent.createChooser(sendIntent, "Bagikan Video"),
+                            fallbackToast = "Tidak ada aplikasi untuk membagikan video",
+                        )
                     }
                 )
 

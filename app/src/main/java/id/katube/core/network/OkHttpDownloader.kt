@@ -35,11 +35,22 @@ class OkHttpDownloader(private val client: OkHttpClient) : Downloader() {
             values.forEach { reqBuilder.addHeader(name, it) }
         }
 
-        // Pastikan User-Agent selalu Google Chrome modern agar tidak ditimpa oleh default NewPipeExtractor (Firefox)
-        reqBuilder.removeHeader("User-Agent")
-        reqBuilder.addHeader("User-Agent", USER_AGENT)
+        // Jangan timpa User-Agent klien mobile resmi NewPipe (com.google.android.youtube / ios / VisionOS)!
+        // Hanya ganti ke User-Agent Chrome jika tidak ada header User-Agent atau memakai Firefox fallback bawaan NewPipe.
+        val suppliedUa = request.headers().entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value?.firstOrNull().orEmpty()
+        val isMobileApiUa = suppliedUa.contains("com.google.android.youtube", ignoreCase = true) ||
+            suppliedUa.contains("com.google.android.apps.youtube", ignoreCase = true) ||
+            suppliedUa.contains("com.google.ios.youtube", ignoreCase = true) ||
+            suppliedUa.contains("Macintosh", ignoreCase = true)
+        if (!isMobileApiUa && (suppliedUa.isBlank() || suppliedUa.contains("Firefox/", ignoreCase = true))) {
+            reqBuilder.removeHeader("User-Agent")
+            reqBuilder.addHeader("User-Agent", USER_AGENT)
+        }
 
-        if (currentCookies.isNotBlank() && reqBuilder.build().header("Cookie").isNullOrBlank()) {
+        // Hanya lampirkan Cookie web desktop untuk endpoint web, BUKAN endpoint player mobile Android/iOS
+        if (!isMobileApiUa && currentCookies.isNotBlank() && reqBuilder.build().header("Cookie").isNullOrBlank()) {
             reqBuilder.addHeader("Cookie", currentCookies)
         }
 

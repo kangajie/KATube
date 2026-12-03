@@ -45,8 +45,20 @@ class ChannelViewModel @Inject constructor(
     private val _isSearchActive = MutableStateFlow(false)
     val isSearchActive: StateFlow<Boolean> = _isSearchActive.asStateFlow()
 
+    private val _hasMoreVideos = MutableStateFlow(true)
+    val hasMoreVideos: StateFlow<Boolean> = _hasMoreVideos.asStateFlow()
+
+    private val _isLoadingMore = MutableStateFlow(false)
+    val isLoadingMore: StateFlow<Boolean> = _isLoadingMore.asStateFlow()
+
+    private var isFetchingBatch = false
+    private var progressiveJob: kotlinx.coroutines.Job? = null
+
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+        if (query.isNotBlank() && _hasMoreVideos.value) {
+            loadMoreVideos()
+        }
     }
 
     fun toggleSearch() {
@@ -58,6 +70,65 @@ class ChannelViewModel @Inject constructor(
 
     fun clearSearch() {
         _searchQuery.value = ""
+    }
+
+    private suspend fun fetchNextBatch(): Boolean {
+        if (isFetchingBatch || !_hasMoreVideos.value) return false
+        val current = _uiState.value as? ChannelUiState.Success ?: return false
+        isFetchingBatch = true
+        _isLoadingMore.value = true
+        return try {
+            val result = repository.getMoreChannelVideos(channelId)
+            result.fold(
+                onSuccess = { newVideos ->
+                    if (newVideos.isEmpty()) {
+                        _hasMoreVideos.value = false
+                        false
+                    } else {
+                        val existingIds = current.channel.videos.map { it.id }.toSet()
+                        val distinctNew = newVideos.filterNot { existingIds.contains(it.id) }
+                        if (distinctNew.isEmpty()) {
+                            _hasMoreVideos.value = false
+                            false
+                        } else {
+                            val updatedList = id.katube.ui.search.SearchResultRanker.sortVideosNewestFirst(
+                                current.channel.videos + distinctNew
+                            )
+                            _uiState.value = ChannelUiState.Success(current.channel.copy(videos = updatedList))
+                            true
+                        }
+                    }
+                },
+                onFailure = {
+                    false
+                }
+            )
+        } finally {
+            isFetchingBatch = false
+            _isLoadingMore.value = false
+        }
+    }
+
+    fun loadMoreVideos() {
+        if (isFetchingBatch || !_hasMoreVideos.value) return
+        viewModelScope.launch {
+            fetchNextBatch()
+        }
+    }
+
+    private fun startProgressiveLoading() {
+        progressiveJob?.cancel()
+        progressiveJob = viewModelScope.launch {
+            // Beri jeda 800ms agar UI channel pertama render dengan mulus
+            kotlinx.coroutines.delay(800)
+            var batchCount = 0
+            while (_hasMoreVideos.value && batchCount < 30) {
+                val fetched = fetchNextBatch()
+                if (!fetched) break
+                batchCount++
+                kotlinx.coroutines.delay(500)
+            }
+        }
     }
 
     val isSubscribed: StateFlow<Boolean> = syncRepository.subscribedChannels
@@ -111,6 +182,8 @@ class ChannelViewModel @Inject constructor(
         }
 
         loadJob?.cancel()
+        progressiveJob?.cancel()
+        _hasMoreVideos.value = true
         loadJob = viewModelScope.launch {
             if (_uiState.value !is ChannelUiState.Success) {
                 _uiState.value = ChannelUiState.Loading
@@ -119,6 +192,7 @@ class ChannelViewModel @Inject constructor(
             result.fold(
                 onSuccess = { channel ->
                     _uiState.value = ChannelUiState.Success(channel)
+                    startProgressiveLoading()
                 },
                 onFailure = { error ->
                     if (_uiState.value !is ChannelUiState.Success) {

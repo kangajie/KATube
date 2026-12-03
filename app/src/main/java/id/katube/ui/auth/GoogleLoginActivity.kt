@@ -20,8 +20,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -138,7 +141,13 @@ class GoogleLoginActivity : ComponentActivity() {
         var isFinalizing by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
 
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
             // Header TopBar Bersih Ala Go VideoTube: Hanya tombol Kembali dan Judul
             Row(
                 modifier = Modifier
@@ -190,6 +199,9 @@ class GoogleLoginActivity : ComponentActivity() {
                             settings.databaseEnabled = true
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
+                            settings.setSupportZoom(false)
+                            settings.builtInZoomControls = false
+                            settings.displayZoomControls = false
 
                             // User-Agent Chrome Android resmi: Menghapus "; wv" dan "Version/4.0"
                             // agar Google tidak memblokir dengan peringatan "This browser or app may not be secure"

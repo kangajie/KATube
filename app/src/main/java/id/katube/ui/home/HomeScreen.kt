@@ -1,10 +1,13 @@
 package id.katube.ui.home
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,11 +16,13 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.Text
+import id.katube.ui.components.KATubePullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -28,9 +33,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.media3.common.util.UnstableApi
@@ -68,13 +74,16 @@ fun HomeScreen(
 
     val gridState = rememberLazyGridState()
 
-    // Pull to refresh setup
-    val pullToRefreshState = rememberPullToRefreshState()
-    LaunchedEffect(pullToRefreshState.isRefreshing) {
-        if (pullToRefreshState.isRefreshing) {
-            viewModel.refreshSuspend()
-            gridState.scrollToItem(0)
-            pullToRefreshState.endRefresh()
+    // Pull to refresh setup (Material3 1.3 PullToRefreshBox)
+    var isRefreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(isRefreshing) {
+        if (isRefreshing) {
+            try {
+                viewModel.refreshSuspend()
+                gridState.scrollToItem(0)
+            } finally {
+                isRefreshing = false
+            }
         }
     }
 
@@ -86,7 +95,7 @@ fun HomeScreen(
                 if (gridState.firstVisibleItemIndex > 0) {
                     gridState.animateScrollToItem(0)
                 } else {
-                    pullToRefreshState.startRefresh()
+                    isRefreshing = true
                 }
             }
         }
@@ -119,10 +128,10 @@ fun HomeScreen(
         )
 
         // Konten Feed Beranda dengan Pull to Refresh
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .nestedScroll(pullToRefreshState.nestedScrollConnection),
+        KATubePullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { isRefreshing = true },
+            modifier = Modifier.fillMaxSize(),
         ) {
             when (val state = uiState) {
                 is HomeUiState.Loading -> {
@@ -156,6 +165,42 @@ fun HomeScreen(
                             SaweriaBannerCard()
                         }
 
+                        if (state.videos.isEmpty()) {
+                            item(key = "empty_home_state", span = { GridItemSpan(maxLineSpan) }) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        text = if (selectedCategory == "Live/Siaran Langsung") {
+                                            "Belum ada siaran langsung yang ditemukan saat ini"
+                                        } else {
+                                            "Belum ada video tersedia di kategori ini"
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Button(
+                                        onClick = { viewModel.refresh() },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Gold,
+                                            contentColor = MaterialTheme.colorScheme.background,
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = "Muat Ulang",
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         items(
                             items = state.videos,
                             key = { it.id.ifEmpty { it.url } }
@@ -164,7 +209,7 @@ fun HomeScreen(
                                 video = video,
                                 onClick = {
                                     mainViewModel.playerController.pendingPreviewItem = video
-                                    if (video.isMix && (!video.playlistId.isNullOrEmpty() || video.id.startsWith("RD"))) {
+                                    if (video.isMix) {
                                         mainViewModel.playMix(video) { targetId ->
                                             onVideoClick(targetId)
                                         }
@@ -177,7 +222,7 @@ fun HomeScreen(
                                 },
                                 onPlayInPopup = {
                                     mainViewModel.playerController.pendingPreviewItem = video
-                                    if (video.isMix && (!video.playlistId.isNullOrEmpty() || video.id.startsWith("RD"))) {
+                                    if (video.isMix) {
                                         mainViewModel.playMix(video) { targetId ->
                                             onVideoClick(targetId)
                                             (context as? id.katube.MainActivity)?.enterPipMode()
@@ -228,16 +273,6 @@ fun HomeScreen(
                         }
                     }
                 }
-            }
-
-            // Indikator Pull to Refresh hanya muncul ketika user menarik layar atau sedang refresh
-            if (pullToRefreshState.isRefreshing || pullToRefreshState.progress > 0f) {
-                PullToRefreshContainer(
-                    state = pullToRefreshState,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    contentColor = Gold,
-                )
             }
         }
     }

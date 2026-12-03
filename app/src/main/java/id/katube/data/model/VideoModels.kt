@@ -24,6 +24,7 @@ data class VideoItem(
     val playbackPercent: Float = 0f,
     val isLive: Boolean = false,
     val rawDurationText: String? = null,
+    val isShort: Boolean = false,
 ) {
     /**
      * Persentase durasi tontonan (0.0f sampai 1.0f) untuk tanda pemutaran di thumbnail.
@@ -91,6 +92,97 @@ data class VideoItem(
                 else -> "$viewCount x"
             }
         }
+
+    /**
+     * Mengembalikan true hanya jika item ini adalah satu video/lagu tunggal murni,
+     * bukan kartu Mix (RD...) atau Playlist bersarang.
+     */
+    fun isPureSingleVideo(allowPlaylistId: String? = null): Boolean {
+        if (id.length != 11) return false
+        if (id.startsWith("RD") || id.startsWith("PL") || id.startsWith("VL") || id.startsWith("UC") || id.startsWith("OLAK")) {
+            return false
+        }
+        if (isMix) return false
+
+        val plId = playlistId?.trim().orEmpty()
+        if (plId.isNotEmpty()) {
+            val matchesAllowedStandardPlaylist = allowPlaylistId != null &&
+                !allowPlaylistId.startsWith("RD", ignoreCase = true) &&
+                plId.equals(allowPlaylistId, ignoreCase = true)
+            if (!matchesAllowedStandardPlaylist) return false
+        }
+
+        val lowerUrl = url.lowercase()
+        val allowedLower = allowPlaylistId?.takeIf { !it.startsWith("RD", ignoreCase = true) }?.lowercase()
+        if (lowerUrl.contains("/playlist?") ||
+            lowerUrl.contains("list=rd") ||
+            lowerUrl.contains("list=olak") ||
+            (lowerUrl.contains("list=pl") && (allowedLower == null || !lowerUrl.contains("list=$allowedLower")))
+        ) {
+            return false
+        }
+
+        val trimmedTitle = title.trim()
+        if (trimmedTitle.equals("Mix", ignoreCase = true) ||
+            trimmedTitle.equals("My Mix", ignoreCase = true) ||
+            trimmedTitle.equals("Mix Saya", ignoreCase = true) ||
+            trimmedTitle.startsWith("Mix -", ignoreCase = true) ||
+            trimmedTitle.startsWith("Mix –", ignoreCase = true) ||
+            trimmedTitle.startsWith("Mix —", ignoreCase = true) ||
+            trimmedTitle.startsWith("Mix:", ignoreCase = true)
+        ) {
+            return false
+        }
+
+        val trimmedUploader = uploaderName.trim()
+        if (trimmedUploader.equals("YouTube Mix", ignoreCase = true) ||
+            trimmedUploader.endsWith(", dan lainnya", ignoreCase = true) ||
+            trimmedUploader.endsWith(" dan lainnya", ignoreCase = true) ||
+            trimmedUploader.endsWith(" & others", ignoreCase = true) ||
+            trimmedUploader.endsWith(", and more", ignoreCase = true)
+        ) {
+            return false
+        }
+
+        if (uploadDateText?.trim()?.equals("Mix", ignoreCase = true) == true) {
+            return false
+        }
+
+        return true
+    }
+
+    /**
+     * Mengembalikan true jika item ini merupakan video YouTube Shorts.
+     * Digunakan untuk mencegah Shorts muncul di Beranda agar tetap berada di tab Shorts saja.
+     */
+    fun isShortVideo(): Boolean {
+        if (isShort) return true
+        val lowerUrl = url.lowercase()
+        if (lowerUrl.contains("/shorts/")) return true
+        if (isMix) return false
+
+        val cleanDur = rawDurationText?.trim().orEmpty()
+        if (cleanDur.equals("Short", ignoreCase = true) || cleanDur.equals("Shorts", ignoreCase = true)) {
+            return true
+        }
+
+        if (uploaderName.trim().equals("YouTube Short", ignoreCase = true)) {
+            return true
+        }
+
+        if (!isLive && durationSeconds in 0L..180L && SHORT_TITLE_TAG_REGEX.containsMatchIn(title)) {
+            return true
+        }
+
+        return false
+    }
+
+    companion object {
+        private val SHORT_TITLE_TAG_REGEX = Regex(
+            """(?:^|\s)#shorts?\b|[\(\[]\s*shorts?\s*[\)\]]""",
+            RegexOption.IGNORE_CASE,
+        )
+    }
 }
 
 /**
@@ -107,6 +199,8 @@ data class ChannelItem(
     val description: String? = null,
     val videos: List<VideoItem> = emptyList(),
     val playlists: List<PlaylistItem> = emptyList(),
+    val isVerified: Boolean = false,
+    val streamCount: Long = 0,
 ) {
     val formattedSubscribers: String
         get() {
@@ -118,6 +212,40 @@ data class ChannelItem(
                 else -> "$subscriberCount pelanggan"
             }
         }
+}
+
+/**
+ * Gabungan hasil pencarian YouTube (channel relevan + daftar video).
+ */
+@Immutable
+data class SearchResultsBundle(
+    val channels: List<ChannelItem> = emptyList(),
+    val videos: List<VideoItem> = emptyList(),
+)
+
+/**
+ * Halaman hasil pencarian video InnerTube beserta token continuation berikutnya.
+ */
+@Immutable
+data class SearchVideoPage(
+    val videos: List<VideoItem> = emptyList(),
+    val nextContinuationToken: String? = null,
+)
+
+/**
+ * Mode pengurutan hasil pencarian video.
+ */
+enum class SearchSortMode(val label: String) {
+    NEWEST("Terbaru"),
+    RELEVANT("Relevan"),
+}
+
+/**
+ * Mode pengurutan komentar YouTube resmi (Teratas vs Terbaru).
+ */
+enum class CommentSortMode {
+    TOP,
+    NEWEST,
 }
 
 /**
@@ -188,6 +316,7 @@ data class StreamBundle(
     val uploaderSubscriberCount: Long = 0,
     val uploaderSubscriberText: String? = null,
     val availableSubtitles: List<SubtitleItem> = emptyList(),
+    val dashManifestXml: String? = null,
 ) {
     val formattedSubscribers: String
         get() {
@@ -235,6 +364,9 @@ data class CommentItem(
     val uploadDateText: String? = null,
     val likeCount: Int = 0,
     val isUserComment: Boolean = false,
+    val isEdited: Boolean = false,
+    val editParams: String? = null,
+    val deleteParams: String? = null,
 ) {
     val formattedLikes: String
         get() = if (likeCount > 0) "$likeCount" else ""

@@ -30,11 +30,19 @@ class SubscriptionsViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val isSyncing: StateFlow<Boolean> = syncRepository.isSyncing
 
+    private var lastSyncTime = 0L
+
     fun removeVideo(videoId: String) {
         _hiddenVideoIds.value = _hiddenVideoIds.value + videoId
     }
 
-    fun sync() {
+    fun sync(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        // Jangan sync ulang jika data saluran sudah ada dan sinkronisasi terakhir kurang dari 10 menit
+        if (!force && now - lastSyncTime < 10 * 60 * 1000L && subscribedChannels.value.isNotEmpty()) {
+            return
+        }
+        lastSyncTime = now
         viewModelScope.launch {
             syncRepository.syncAll()
         }
@@ -43,7 +51,7 @@ class SubscriptionsViewModel @Inject constructor(
     suspend fun refreshSuspend() {
         val account = authRepository.account.first()
         if (account.isLoggedIn) {
-            syncRepository.syncAll()
+            sync(force = true)
         }
     }
 }

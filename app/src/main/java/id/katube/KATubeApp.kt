@@ -9,8 +9,10 @@ import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -33,14 +35,66 @@ class KATubeApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        setupGlobalCrashHandler()
         initNewPipe()
         initCoilCache()
         initRecommendationNotifications()
         applyStoredLocalization()
     }
 
+    private fun setupGlobalCrashHandler() {
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            android.util.Log.e("KATubeApp", "Uncaught exception on thread: ${thread.name}", throwable)
+            try {
+                val logFile = java.io.File(filesDir, "katube_crash.log")
+                val timestamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                logFile.appendText("[$timestamp] [${thread.name}] ${throwable.stackTraceToString()}\n\n")
+            } catch (_: Exception) {}
+
+            // Prevent app termination from ForegroundServiceStartNotAllowedException on Android 12+
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                if (throwable is android.app.ForegroundServiceStartNotAllowedException) {
+                    android.util.Log.w("KATubeApp", "Swallowed ForegroundServiceStartNotAllowedException to prevent app crash")
+                    return@setDefaultUncaughtExceptionHandler
+                }
+            }
+
+            // Prevent crash from Compose duplicate key IllegalArgumentException
+            if (throwable is IllegalArgumentException && throwable.message?.contains("key", ignoreCase = true) == true) {
+                android.util.Log.w("KATubeApp", "Swallowed Compose key exception to prevent app crash", throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+
+            // Prevent crash from network socket resets, pipe breaks, or cancellation in background
+            if (throwable is java.io.IOException || throwable is java.util.concurrent.CancellationException) {
+                android.util.Log.w("KATubeApp", "Swallowed network/cancellation exception to prevent app crash", throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+
+            // Prevent crash from OEM ConnectivityThread / ConnectivityManager SecurityException on network switches
+            val isConnectivityThread = thread.name.contains("ConnectivityThread", ignoreCase = true)
+            val isConnectivityStack = throwable.stackTraceToString().contains("ConnectivityManager", ignoreCase = true)
+            if (isConnectivityThread || (throwable is SecurityException && isConnectivityStack)) {
+                android.util.Log.w("KATubeApp", "Swallowed ConnectivityManager thread exception on network transition", throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+
+            // Prevent crash from transient MediaCodec error
+            if (throwable is android.media.MediaCodec.CodecException || throwable.cause is android.media.MediaCodec.CodecException) {
+                android.util.Log.w("KATubeApp", "Swallowed MediaCodec exception to prevent app crash", throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
     private fun applyStoredLocalization() {
-        CoroutineScope(Dispatchers.IO).launch {
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            android.util.Log.w("KATubeApp", "Localization init error ignored", throwable)
+        }
+        CoroutineScope(Dispatchers.IO + SupervisorJob() + handler).launch {
             try {
                 if (::preferencesRepository.isInitialized) {
                     val country = preferencesRepository.contentCountry.first()
@@ -85,18 +139,18 @@ class KATubeApp : Application() {
             .okHttpClient(client)
             .memoryCache {
                 coil.memory.MemoryCache.Builder(this)
-                    .maxSizePercent(0.25) // Alokasikan 25% heap memory untuk cache thumbnail & avatar
+                    .maxSizePercent(0.18) // Alokasikan 18% heap memory (ringan & cukup untuk ratusan item thumbnail)
                     .build()
             }
             .diskCache {
                 coil.disk.DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(150L * 1024 * 1024) // 150 MB Cache Disk Thumbnail agar browsing sat-set & hemat kuota
+                    .maxSizeBytes(100L * 1024 * 1024) // 100 MB Cache Disk Thumbnail agar browsing sat-set & hemat kuota
                     .build()
             }
             .crossfade(150) // Transisi gambar halus tanpa kedip
             .allowRgb565(true) // Hemat 50% memori bitmap RAM untuk thumbnail video
-            .networkObserverEnabled(true)
+            .networkObserverEnabled(false) // Hindari callback ConnectivityManager ekstra saat transisi jaringan
             .respectCacheHeaders(false)
             .build()
 

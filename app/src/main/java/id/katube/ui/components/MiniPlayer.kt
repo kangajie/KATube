@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.Player
+import id.katube.core.util.createCompatPlayerView
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import id.katube.data.model.StreamBundle
@@ -80,45 +81,81 @@ fun MiniPlayer(
     onPrevious: () -> Unit = {},
     onNext: () -> Unit = {},
 ) {
-    val miniDragAnimatable = remember { Animatable(0f) }
+    val miniDragX = remember { Animatable(0f) }
+    val miniDragY = remember { Animatable(0f) }
     val coroutineScope = rememberCoroutineScope()
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(56.dp)
-            .offset { IntOffset(0, miniDragAnimatable.value.roundToInt()) }
-            .alpha(1f - (abs(miniDragAnimatable.value) / 500f).coerceIn(0f, 0.35f))
+            .offset { IntOffset(miniDragX.value.roundToInt(), miniDragY.value.roundToInt()) }
+            .alpha((1f - (abs(miniDragY.value) / 400f + abs(miniDragX.value) / 600f)).coerceIn(0.2f, 1f))
             .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
             .background(MaterialTheme.colorScheme.surface)
             .draggable(
-                orientation = Orientation.Vertical,
-                onDragStarted = { },
+                orientation = Orientation.Horizontal,
+                state = rememberDraggableState { delta ->
+                    coroutineScope.launch {
+                        miniDragX.snapTo(miniDragX.value + delta)
+                    }
+                },
                 onDragStopped = { velocity ->
-                    if (velocity < -300f || miniDragAnimatable.value < -25f) {
+                    if (velocity < -350f || miniDragX.value < -80f) {
+                        // Geser kiri -> Lagu Berikutnya (Next) dengan transisi mulus
+                        coroutineScope.launch {
+                            miniDragX.animateTo(-300f, tween(140, easing = FastOutSlowInEasing))
+                            onNext()
+                            miniDragX.snapTo(260f)
+                            miniDragX.animateTo(0f, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow))
+                        }
+                    } else if (velocity > 350f || miniDragX.value > 80f) {
+                        // Geser kanan -> Lagu Sebelumnya (Previous) dengan transisi mulus
+                        coroutineScope.launch {
+                            miniDragX.animateTo(300f, tween(140, easing = FastOutSlowInEasing))
+                            onPrevious()
+                            miniDragX.snapTo(-260f)
+                            miniDragX.animateTo(0f, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow))
+                        }
+                    } else {
+                        coroutineScope.launch {
+                            miniDragX.animateTo(0f, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow))
+                        }
+                    }
+                }
+            )
+            .draggable(
+                orientation = Orientation.Vertical,
+                state = rememberDraggableState { delta ->
+                    coroutineScope.launch {
+                        miniDragY.snapTo(miniDragY.value + delta)
+                    }
+                },
+                onDragStopped = { velocity ->
+                    if (velocity < -300f || miniDragY.value < -25f) {
                         // Geser ke atas: langsung buka layar penuh tontonan selaras dengan transisi slide-up
                         onClick()
                         coroutineScope.launch {
-                            miniDragAnimatable.animateTo(
+                            miniDragY.animateTo(
                                 targetValue = -250f,
                                 animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
                             )
-                            miniDragAnimatable.snapTo(0f)
+                            miniDragY.snapTo(0f)
                         }
-                    } else if (velocity > 500f || miniDragAnimatable.value > 40f) {
+                    } else if (velocity > 500f || miniDragY.value > 40f) {
                         // Geser ke bawah: ciutkan dan tutup mini player
                         coroutineScope.launch {
-                            miniDragAnimatable.animateTo(
+                            miniDragY.animateTo(
                                 targetValue = 200f,
                                 animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
                             )
                             onClose()
-                            miniDragAnimatable.snapTo(0f)
+                            miniDragY.snapTo(0f)
                         }
                     } else {
                         // Pantulkan kembali ke posisi awal secara halus
                         coroutineScope.launch {
-                            miniDragAnimatable.animateTo(
+                            miniDragY.animateTo(
                                 targetValue = 0f,
                                 animationSpec = spring(
                                     dampingRatio = Spring.DampingRatioLowBouncy,
@@ -126,11 +163,6 @@ fun MiniPlayer(
                                 )
                             )
                         }
-                    }
-                },
-                state = rememberDraggableState { delta ->
-                    coroutineScope.launch {
-                        miniDragAnimatable.snapTo(miniDragAnimatable.value + delta)
                     }
                 }
             )
@@ -154,7 +186,7 @@ fun MiniPlayer(
                 if (!isAudioOnly && player != null && player.playbackState != Player.STATE_IDLE && player.currentMediaItem != null) {
                     AndroidView(
                         factory = { ctx ->
-                            PlayerView(ctx).apply {
+                            createCompatPlayerView(ctx, isMiniPlayer = true).apply {
                                 useController = false
                                 this.player = player
                             }
@@ -163,6 +195,9 @@ fun MiniPlayer(
                             if (view.player != player) {
                                 view.player = player
                             }
+                        },
+                        onRelease = { view ->
+                            view.player = null
                         },
                         modifier = Modifier.fillMaxSize(),
                     )

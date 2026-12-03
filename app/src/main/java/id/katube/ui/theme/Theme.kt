@@ -1,6 +1,6 @@
 package id.katube.ui.theme
 
-import android.app.Activity
+import id.katube.core.util.findActivity
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -58,7 +58,7 @@ fun KATubeTheme(
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as Activity).window
+            val window = view.context.findActivity()?.window ?: return@SideEffect
             val insetsController = WindowCompat.getInsetsController(window, view)
 
             window.statusBarColor = colorScheme.background.toArgb()

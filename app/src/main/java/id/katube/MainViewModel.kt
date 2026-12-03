@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -35,6 +36,13 @@ class MainViewModel @Inject constructor(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = ThemeMode.SYSTEM,
+        )
+
+    val backgroundPlayMode: StateFlow<String> = preferencesRepository.backgroundPlayMode
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = "Selalu aktif",
         )
 
     val account: StateFlow<GoogleAccount> = authRepository.account
@@ -198,31 +206,52 @@ class MainViewModel @Inject constructor(
                 val result = syncRepository.fetchPlaylistDetails(playlistIdToFetch, seedVideoId = seedVideoId.ifBlank { null })
                 result.fold(
                     onSuccess = { playlist ->
-                        // Pastikan seluruh video di dalam antrean Mix adalah video satuan murni (bukan mix wrapper)
+                        // Pastikan seluruh video di dalam antrean Mix adalah video satuan murni (tanpa Mix bersarang)
                         val cleanVideos = playlist.videos
-                            .filter {
-                                it.id.length == 11 &&
-                                !it.id.startsWith("RD") &&
-                                !it.isMix &&
-                                !it.title.startsWith("Mix -", ignoreCase = true) &&
-                                !it.title.startsWith("Mix –", ignoreCase = true) &&
-                                !it.uploaderName.contains("dan lainnya", ignoreCase = true) &&
-                                !it.uploaderName.contains("& others", ignoreCase = true)
-                            }
+                            .filter { it.isPureSingleVideo() }
                             .map { it.copy(isMix = false, playlistId = null) }
-                        val cleanPlaylist = playlist.copy(videos = cleanVideos)
+                        val cardTitle = video.title.trim()
+                        val resolvedMixName = when {
+                            playlist.name.isNotBlank() &&
+                                !playlist.name.equals("YouTube Mix", ignoreCase = true) &&
+                                !playlist.name.startsWith("{") -> {
+                                    if (playlist.name.contains("mix", ignoreCase = true)) playlist.name
+                                    else "Mix - ${playlist.name}"
+                                }
+                            cardTitle.isNotBlank() && !cardTitle.equals("Video YouTube", ignoreCase = true) -> {
+                                if (cardTitle.contains("mix", ignoreCase = true)) cardTitle
+                                else "Mix - $cardTitle"
+                            }
+                            else -> "YouTube Mix"
+                        }
+                        val cleanPlaylist = playlist.copy(
+                            name = resolvedMixName,
+                            uploaderName = "YouTube Mix",
+                            videos = cleanVideos
+                        )
 
                         if (cleanPlaylist.videos.isNotEmpty()) {
-                            val targetVideo = if (seedVideoId.isNotBlank()) {
-                                cleanPlaylist.videos.firstOrNull { it.id == seedVideoId } ?: cleanPlaylist.videos.first()
+                            // Mix selalu mulai dari video PERTAMA di antrean (index 0), bukan dari posisi seedVideo di tengah.
+                            // Ini karena YouTube Mix mengembalikan playlist dengan seed di posisi acak (misal ke-21/45).
+                            // Jika seed ada di dalam list, pindahkan ke posisi pertama agar antrean mulai dari sana.
+                            val seedIndex = if (seedVideoId.isNotBlank()) cleanPlaylist.videos.indexOfFirst { it.id == seedVideoId } else -1
+                            val reorderedVideos = if (seedIndex > 0) {
+                                // Susun ulang: seed di depan, lanjut video berikutnya (wrap around ke awal jika perlu)
+                                cleanPlaylist.videos.subList(seedIndex, cleanPlaylist.videos.size) +
+                                cleanPlaylist.videos.subList(0, seedIndex)
                             } else {
-                                cleanPlaylist.videos.first()
+                                cleanPlaylist.videos
                             }
-                            val startIdx = cleanPlaylist.videos.indexOfFirst { it.id == targetVideo.id }.coerceAtLeast(0)
-                            playerController.setPlaylistQueue(cleanPlaylist, startIdx)
-                            playerController.prepareForNewVideo(targetVideo.id, previewItem = targetVideo)
-                            onStart(targetVideo.id)
-                        } else if (seedVideoId.isNotBlank()) {
+                            val reorderedPlaylist = cleanPlaylist.copy(videos = reorderedVideos)
+                            val targetVideo = reorderedVideos.first()
+
+                            playerController.setPlaylistQueue(reorderedPlaylist, startIndex = 0)
+
+                            if (seedVideoId.isBlank() || playerController.currentStreamBundle.value?.videoId != targetVideo.id) {
+                                playerController.prepareForNewVideo(targetVideo.id, previewItem = targetVideo)
+                                onStart(targetVideo.id)
+                            }
+                        } else if (seedVideoId.isNotBlank() && safePreview != null) {
                             playerController.prepareForNewVideo(seedVideoId, previewItem = safePreview)
                             onStart(seedVideoId)
                         }
@@ -237,6 +266,22 @@ class MainViewModel @Inject constructor(
             } else if (seedVideoId.isNotBlank()) {
                 playerController.prepareForNewVideo(seedVideoId, previewItem = safePreview)
                 onStart(seedVideoId)
+            }
+        }
+    }
+
+    private var lastResumeHistoryRefreshTime = 0L
+
+    fun refreshHistoryOnAppResume() {
+        val now = System.currentTimeMillis()
+        if (now - lastResumeHistoryRefreshTime < 60_000L) {
+            return
+        }
+        lastResumeHistoryRefreshTime = now
+        viewModelScope.launch {
+            val acc = authRepository.account.first()
+            if (acc.isLoggedIn && acc.cookies.isNotBlank()) {
+                syncRepository.fetchWatchHistory(acc.cookies)
             }
         }
     }

@@ -1,5 +1,6 @@
 package id.katube.ui.search
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,21 +16,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.outlined.NorthWest
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -40,16 +47,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import coil.compose.AsyncImage
 import id.katube.R
+import id.katube.data.model.ChannelItem
 import id.katube.ui.components.ErrorView
 import id.katube.ui.components.VideoCard
 import id.katube.ui.components.VideoCardSkeleton
@@ -71,6 +82,7 @@ import id.katube.ui.theme.Gold
 fun SearchScreen(
     onNavigateBack: () -> Unit,
     onVideoClick: (String) -> Unit,
+    onChannelClick: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: SearchViewModel = hiltViewModel(),
     mainViewModel: id.katube.MainViewModel = hiltViewModel(),
@@ -79,6 +91,7 @@ fun SearchScreen(
     val suggestions by viewModel.suggestions.collectAsState()
     val resultState by viewModel.resultState.collectAsState()
     val isLoadingMore by viewModel.isLoadingMore.collectAsState()
+    val selectedTab by viewModel.selectedTab.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
     val searchHistoryEnabled by viewModel.searchHistoryEnabled.collectAsState()
 
@@ -97,7 +110,7 @@ fun SearchScreen(
 
     val searchGridState = rememberLazyGridState()
 
-    // Infinite scroll trigger untuk pencarian
+    // Infinite scroll trigger untuk pencarian video terbaru
     val shouldLoadMore by remember(searchGridState, gridColumns) {
         derivedStateOf {
             val totalItems = searchGridState.layoutInfo.totalItemsCount
@@ -106,8 +119,8 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) {
+    LaunchedEffect(shouldLoadMore, selectedTab) {
+        if (shouldLoadMore && selectedTab != SearchFilterTab.CHANNELS && selectedTab != SearchFilterTab.LIVE) {
             viewModel.loadMore()
         }
     }
@@ -369,71 +382,242 @@ fun SearchScreen(
                     }
 
                     is SearchResultState.Success -> {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(gridColumns),
-                            state = searchGridState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 24.dp),
-                        ) {
-                            items(
-                                items = state.videos,
-                                key = { it.id.ifEmpty { it.url } }
-                            ) { video ->
-                                VideoCard(
-                                    video = video,
-                                    onClick = {
-                                        mainViewModel.playerController.pendingPreviewItem = video
-                                        if (video.isMix && (!video.playlistId.isNullOrEmpty() || video.id.startsWith("RD"))) {
-                                            mainViewModel.playMix(video) { targetId ->
-                                                onVideoClick(targetId)
-                                            }
-                                        } else {
-                                            onVideoClick(video.id)
-                                        }
-                                    },
-                                    onPlayNext = {
-                                        mainViewModel.playerController.addToQueueNext(video)
-                                        android.widget.Toast.makeText(context, "Akan diputar berikutnya", android.widget.Toast.LENGTH_SHORT).show()
-                                    },
-                                    onAddToQueue = {
-                                        mainViewModel.playerController.addToQueue(video)
-                                        android.widget.Toast.makeText(context, "Ditambahkan ke antrean", android.widget.Toast.LENGTH_SHORT).show()
-                                    },
-                                    onPlayInBackground = {
-                                        mainViewModel.playerController.playInBackground(video.id, preview = video)
-                                    },
-                                    onPlayInPopup = {
-                                        mainViewModel.playerController.pendingPreviewItem = video
-                                        onVideoClick(video.id)
-                                        (context as? id.katube.MainActivity)?.enterPipMode()
-                                    },
-                                    onAddToPlaylist = {
-                                        mainViewModel.openAddToPlaylist(video)
-                                    },
-                                    onAddToWatchLater = {
-                                        mainViewModel.addToWatchLater(video) { _, msg ->
-                                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    onNotInterested = {
-                                        viewModel.removeVideo(video.id)
-                                    },
-                                )
+                        val headerMatchedChannels = remember(state.channels, query) {
+                            SearchResultRanker.filterExactMatchedHeaderChannels(state.channels, query)
+                        }
+                        val displayedChannels = when (selectedTab) {
+                            SearchFilterTab.CHANNELS -> state.channels
+                            SearchFilterTab.VIDEOS, SearchFilterTab.LIVE -> emptyList()
+                            SearchFilterTab.ALL -> if (state.videos.isEmpty()) state.channels.take(5) else headerMatchedChannels
+                        }
+                        val displayedVideos = when (selectedTab) {
+                            SearchFilterTab.CHANNELS -> emptyList()
+                            SearchFilterTab.LIVE -> state.liveVideos
+                            SearchFilterTab.VIDEOS, SearchFilterTab.ALL -> state.videos
+                        }
+
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // Chip Filter Tab (Semua / Video / Live / Channel)
+                            val visibleTabs = remember(state.liveVideos.size) {
+                                if (state.liveVideos.isNotEmpty()) {
+                                    SearchFilterTab.entries
+                                } else {
+                                    listOf(SearchFilterTab.ALL, SearchFilterTab.VIDEOS, SearchFilterTab.CHANNELS)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surface)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                visibleTabs.forEach { tab ->
+                                    val isSelected = selectedTab == tab
+                                    val chipLabel = when (tab) {
+                                        SearchFilterTab.CHANNELS -> if (state.channels.isNotEmpty()) "Channel (${state.channels.size})" else tab.label
+                                        SearchFilterTab.VIDEOS -> if (state.videos.isNotEmpty()) "Video (${state.videos.size})" else tab.label
+                                        SearchFilterTab.LIVE -> if (state.liveVideos.isNotEmpty()) "Live (${state.liveVideos.size})" else tab.label
+                                        SearchFilterTab.ALL -> tab.label
+                                    }
+                                    Surface(
+                                        onClick = { viewModel.setFilterTab(tab) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (isSelected) Gold else MaterialTheme.colorScheme.surfaceVariant,
+                                        border = if (isSelected) null else BorderStroke(
+                                            width = 1.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = chipLabel,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSelected) Color.Black else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
                             }
 
-                            if (isLoadingMore) {
-                                item(span = { GridItemSpan(maxLineSpan) }) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(24.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        CircularProgressIndicator(
-                                            color = Gold,
-                                            modifier = Modifier.size(28.dp),
-                                            strokeWidth = 3.dp,
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(gridColumns),
+                                state = searchGridState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentPadding = PaddingValues(bottom = 24.dp),
+                            ) {
+                                if (displayedChannels.isNotEmpty()) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = if (selectedTab == SearchFilterTab.CHANNELS) {
+                                                    "Hasil Channel (${state.channels.size})"
+                                                } else {
+                                                    "Channel Cocok"
+                                                },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                            )
+                                            if (selectedTab == SearchFilterTab.ALL && state.channels.size > displayedChannels.size) {
+                                                Text(
+                                                    text = "Lihat semua (${state.channels.size})",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Gold,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .clickable { viewModel.setFilterTab(SearchFilterTab.CHANNELS) }
+                                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    items(
+                                        items = displayedChannels,
+                                        key = { ch -> "ch_${ch.id}_${ch.url}" },
+                                        span = { GridItemSpan(maxLineSpan) },
+                                    ) { channel ->
+                                        SearchChannelCard(
+                                            channel = channel,
+                                            onClick = { onChannelClick(channel.url.ifEmpty { channel.id }) },
                                         )
+                                    }
+
+                                    if (displayedVideos.isNotEmpty()) {
+                                        item(span = { GridItemSpan(maxLineSpan) }) {
+                                            HorizontalDivider(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (displayedVideos.isNotEmpty()) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = when (selectedTab) {
+                                                    SearchFilterTab.LIVE -> "Siaran Langsung (${state.liveVideos.size})"
+                                                    else -> if (state.liveVideos.isNotEmpty()) {
+                                                        "Live & Video Terbaru"
+                                                    } else {
+                                                        "Video Terbaru"
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                            )
+                                            Text(
+                                                text = "Urut Terbaru",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Gold,
+                                            )
+                                        }
+                                    }
+
+                                    items(
+                                        items = displayedVideos,
+                                        key = { it.id.ifEmpty { it.url } }
+                                    ) { video ->
+                                        VideoCard(
+                                            video = video,
+                                            onClick = {
+                                                mainViewModel.playerController.pendingPreviewItem = video
+                                                if (video.isMix && (!video.playlistId.isNullOrEmpty() || video.id.startsWith("RD"))) {
+                                                    mainViewModel.playMix(video) { targetId ->
+                                                        onVideoClick(targetId)
+                                                    }
+                                                } else {
+                                                    onVideoClick(video.id)
+                                                }
+                                            },
+                                            onChannelClick = onChannelClick,
+                                            onPlayNext = {
+                                                mainViewModel.playerController.addToQueueNext(video)
+                                                android.widget.Toast.makeText(context, "Akan diputar berikutnya", android.widget.Toast.LENGTH_SHORT).show()
+                                            },
+                                            onAddToQueue = {
+                                                mainViewModel.playerController.addToQueue(video)
+                                                android.widget.Toast.makeText(context, "Ditambahkan ke antrean", android.widget.Toast.LENGTH_SHORT).show()
+                                            },
+                                            onPlayInBackground = {
+                                                mainViewModel.playerController.playInBackground(video.id, preview = video)
+                                            },
+                                            onPlayInPopup = {
+                                                mainViewModel.playerController.pendingPreviewItem = video
+                                                onVideoClick(video.id)
+                                                (context as? id.katube.MainActivity)?.enterPipMode()
+                                            },
+                                            onAddToPlaylist = {
+                                                mainViewModel.openAddToPlaylist(video)
+                                            },
+                                            onAddToWatchLater = {
+                                                mainViewModel.addToWatchLater(video) { _, msg ->
+                                                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            onNotInterested = {
+                                                viewModel.removeVideo(video.id)
+                                            },
+                                        )
+                                    }
+                                }
+
+                                if (displayedChannels.isEmpty() && displayedVideos.isEmpty()) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(32.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = when (selectedTab) {
+                                                    SearchFilterTab.CHANNELS -> "Tidak ada channel ditemukan untuk \"$query\""
+                                                    SearchFilterTab.LIVE -> "Tidak ada siaran langsung ditemukan untuk \"$query\""
+                                                    else -> "Tidak ada hasil ditemukan untuk \"$query\""
+                                                },
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isLoadingMore && selectedTab != SearchFilterTab.CHANNELS && selectedTab != SearchFilterTab.LIVE) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(24.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = Gold,
+                                                modifier = Modifier.size(28.dp),
+                                                strokeWidth = 3.dp,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -442,5 +626,103 @@ fun SearchScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SearchChannelCard(
+    channel: ChannelItem,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!channel.avatarUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = channel.avatarUrl,
+                contentDescription = channel.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .background(Gold.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = channel.name.firstOrNull()?.uppercase() ?: "C",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Gold,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(14.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = channel.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (channel.isVerified) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "Terverifikasi",
+                        tint = Gold,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+
+            val metaParts = listOfNotNull(
+                channel.formattedSubscribers.takeIf { it.isNotBlank() },
+                if (channel.streamCount > 0) "${channel.streamCount} video" else null,
+            )
+            Text(
+                text = metaParts.joinToString(" • ").ifEmpty { "Channel YouTube" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            if (!channel.description.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = channel.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = "Buka Channel",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+        )
     }
 }

@@ -392,7 +392,7 @@ private fun PlaylistContent(
     // Modal Bottom Sheet Pilihan Menu (Sesuai Referensi Tangkapan Layar: 3 Menu Saja)
     if (selectedVideoForMenu != null) {
         val targetVideo = selectedVideoForMenu!!
-        ModalBottomSheet(
+        id.katube.ui.components.KATubeModalBottomSheet(
             onDismissRequest = { selectedVideoForMenu = null },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),

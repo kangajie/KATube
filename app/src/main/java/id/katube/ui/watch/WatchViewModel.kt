@@ -8,6 +8,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import id.katube.core.util.NetworkUtils
 import id.katube.data.extractor.YouTubeRepository
 import id.katube.data.model.CommentItem
+import id.katube.data.model.CommentSortMode
 import id.katube.data.model.PlaylistItem
 import id.katube.data.model.StreamBundle
 import id.katube.data.model.VideoItem
@@ -43,10 +44,16 @@ class WatchViewModel @Inject constructor(
     private val authRepository: id.katube.data.auth.AuthRepository,
 ) : ViewModel() {
 
-    private var currentVideoId: String = checkNotNull(savedStateHandle["videoId"])
+    private var currentVideoId: String = savedStateHandle.get<String>("videoId").orEmpty().ifEmpty {
+        playerController.currentStreamBundle.value?.videoId.orEmpty()
+    }
     fun getCurrentVideoId(): String = currentVideoId
 
-    private val _uiState = MutableStateFlow<WatchUiState>(WatchUiState.Loading())
+    private val _uiState = MutableStateFlow<WatchUiState>(
+        playerController.currentStreamBundle.value?.takeIf { it.videoId == currentVideoId }?.let {
+            WatchUiState.Success(it)
+        } ?: WatchUiState.Loading()
+    )
     val uiState: StateFlow<WatchUiState> = _uiState.asStateFlow()
 
     private val _comments = MutableStateFlow<List<CommentItem>>(emptyList())
@@ -54,6 +61,17 @@ class WatchViewModel @Inject constructor(
 
     private val _isLoadingComments = MutableStateFlow(false)
     val isLoadingComments: StateFlow<Boolean> = _isLoadingComments.asStateFlow()
+
+    private val _isLoadingMoreComments = MutableStateFlow(false)
+    val isLoadingMoreComments: StateFlow<Boolean> = _isLoadingMoreComments.asStateFlow()
+
+    private val _hasMoreComments = MutableStateFlow(false)
+    val hasMoreComments: StateFlow<Boolean> = _hasMoreComments.asStateFlow()
+
+    private val _commentSortMode = MutableStateFlow(CommentSortMode.TOP)
+    val commentSortMode: StateFlow<CommentSortMode> = _commentSortMode.asStateFlow()
+
+    private var commentsMoreJob: Job? = null
 
     private val _isLiked = MutableStateFlow(false)
     val isLiked: StateFlow<Boolean> = _isLiked.asStateFlow()
@@ -93,6 +111,12 @@ class WatchViewModel @Inject constructor(
     val account: StateFlow<id.katube.data.model.GoogleAccount> = authRepository.account
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), id.katube.data.model.GoogleAccount())
 
+    val subtitleTextSize: StateFlow<String> = preferencesRepository.subtitleTextSize
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Normal")
+
+    val subtitleStyleMode: StateFlow<String> = preferencesRepository.subtitleStyleMode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Gelap")
+
     private var nextRelatedContinuation: String? = null
     private fun checkSubscribedLocally(uploaderUrl: String?, uploaderName: String?): Boolean {
         val url = uploaderUrl.orEmpty()
@@ -110,6 +134,50 @@ class WatchViewModel @Inject constructor(
     private var autoDiscoveryJob: Job? = null
     private val sessionPlayedVideoIds = mutableSetOf<String>()
     private var currentCommentsToken: String? = null
+
+    private fun applyWatchNextData(data: id.katube.data.sync.YouTubeSyncRepository.WatchNextData, activeBundle: StreamBundle? = null) {
+        if (!data.viewCountText.isNullOrBlank()) {
+            _videoViewsText.value = data.viewCountText
+        }
+        if (!data.uploadDateText.isNullOrBlank()) {
+            _videoUploadDateText.value = data.uploadDateText
+        }
+        if (!data.commentCountText.isNullOrBlank()) {
+            _commentCountText.value = data.commentCountText
+        }
+        if (!data.commentTeaserText.isNullOrBlank()) {
+            _commentTeaser.value = data.commentTeaserText to data.commentTeaserAvatar
+        }
+        if (!data.subscriberText.isNullOrBlank()) {
+            _uploaderSubscriberText.value = data.subscriberText
+        }
+        if (!data.channelAvatarUrl.isNullOrBlank()) {
+            _channelAvatarUrl.value = data.channelAvatarUrl
+        }
+        currentCommentsToken = data.commentsContinuationToken
+        if (!data.channelId.isNullOrEmpty()) {
+            currentChannelId = data.channelId
+        }
+        val localSub = checkSubscribedLocally(activeBundle?.uploaderUrl ?: currentUploaderUrl, activeBundle?.uploaderName ?: currentUploaderName) ||
+            (!data.channelId.isNullOrEmpty() && syncRepository.isSubscribedLocally(data.channelId))
+        _isSubscribed.value = (data.isSubscribed == true) || localSub
+
+        val isLocalLiked = syncRepository.isLikedLocally(currentVideoId)
+        val isLocalDisliked = syncRepository.isDislikedLocally(currentVideoId)
+        if (isLocalLiked || data.likeStatus == "LIKE") {
+            _isLiked.value = true
+            _isDisliked.value = false
+        } else if (isLocalDisliked || data.likeStatus == "DISLIKE") {
+            _isLiked.value = false
+            _isDisliked.value = true
+        }
+        val pureRelated = data.relatedVideos.filter { it.isPureSingleVideo() }
+        if (pureRelated.isNotEmpty()) {
+            _relatedVideos.value = ((activeBundle?.relatedVideos.orEmpty().filter { it.isPureSingleVideo() }) + pureRelated).distinctBy { it.id }
+            playerController.updateRelatedVideos(pureRelated)
+        }
+        nextRelatedContinuation = data.nextContinuation
+    }
 
     val seekDuration: StateFlow<Int> = preferencesRepository.seekDuration
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 10)
@@ -157,518 +225,37 @@ class WatchViewModel @Inject constructor(
     private var deferredSecondaryTasksJob: Job? = null
     private var commentsJob: Job? = null
 
-    init {
-        viewModelScope.launch {
-            val autoplay = preferencesRepository.autoplayNext.first()
-            playerController.isAutoplayEnabled.value = autoplay
+    private fun StreamBundle.hasPlayableMedia(): Boolean =
+        !selectedVideoUrl.isNullOrEmpty() || selectedAudioUrl.isNotEmpty() || !hlsUrl.isNullOrEmpty()
+
+    /**
+     * Menunggu hingga ExoPlayer benar-benar siap (STATE_READY), sedang memutar, dan telah melewati 1.5 detik pertama
+     * agar 100% bandwidth & CPU awal diprioritaskan penuh ke pemutaran video sebelum memuat komentar/rekomendasi bawah.
+     */
+    private suspend fun awaitVideoPlayingSmoothly(targetVideoId: String) {
+        var waitedMs = 0L
+        while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true && waitedMs < 12_000L) {
+            val isRunningSmoothly =
+                playerController.currentStreamBundle.value?.videoId == targetVideoId &&
+                playerController.playbackState.value == androidx.media3.common.Player.STATE_READY &&
+                playerController.isPlaying.value &&
+                playerController.currentPositionMs.value >= 1_500L
+            if (isRunningSmoothly) break
+            delay(250)
+            waitedMs += 250
         }
-
-        // Amati perubahan lagu yang diputar oleh PlayerController (termasuk dari autoplay background/lock screen)
-        viewModelScope.launch {
-            playerController.currentStreamBundle.collect { activeBundle ->
-                if (activeBundle != null && activeBundle.videoId != currentVideoId && activeBundle.videoId.isNotEmpty()) {
-                    currentVideoId = activeBundle.videoId
-                    val hasPlayableMedia = !activeBundle.selectedVideoUrl.isNullOrEmpty() ||
-                        activeBundle.selectedAudioUrl.isNotEmpty() ||
-                        !activeBundle.hlsUrl.isNullOrEmpty()
-                    if (hasPlayableMedia) {
-                        _uiState.value = WatchUiState.Success(activeBundle)
-                    } else {
-                        _uiState.value = WatchUiState.Loading(
-                            id.katube.data.model.VideoItem(
-                                id = activeBundle.videoId,
-                                url = "https://www.youtube.com/watch?v=${activeBundle.videoId}",
-                                title = activeBundle.title,
-                                uploaderName = activeBundle.uploaderName,
-                                uploaderAvatarUrl = activeBundle.uploaderAvatarUrl,
-                                thumbnailUrl = activeBundle.thumbnailUrl,
-                                durationSeconds = activeBundle.durationSeconds,
-                            )
-                        )
-                    }
-                    _relatedVideos.value = activeBundle.relatedVideos
-                    _uploaderSubscriberText.value = activeBundle.uploaderSubscriberText
-                    currentUploaderUrl = activeBundle.uploaderUrl.orEmpty()
-                    currentUploaderName = activeBundle.uploaderName
-                    sessionPlayedVideoIds.add(activeBundle.videoId)
-
-                    // Pulihkan status suka, tidak suka, dan subscribe untuk video baru ini
-                    _isLiked.value = syncRepository.isLikedLocally(activeBundle.videoId)
-                    _isDisliked.value = syncRepository.isDislikedLocally(activeBundle.videoId)
-                    _isSubscribed.value = checkSubscribedLocally(activeBundle.uploaderUrl, activeBundle.uploaderName)
-
-                    // Reset & muat komentar serta metadata video baru ini seketika
-                    _comments.value = emptyList()
-                    loadComments()
-
-                    watchNextJob?.cancel()
-                    watchNextJob = launch {
-                        syncRepository.fetchWatchNextRelated(activeBundle.videoId).onSuccess { data ->
-                            if (!data.viewCountText.isNullOrBlank()) {
-                                _videoViewsText.value = data.viewCountText
-                            }
-                            if (!data.uploadDateText.isNullOrBlank()) {
-                                _videoUploadDateText.value = data.uploadDateText
-                            }
-                            if (!data.commentCountText.isNullOrBlank()) {
-                                _commentCountText.value = data.commentCountText
-                            }
-                            if (!data.commentTeaserText.isNullOrBlank()) {
-                                _commentTeaser.value = data.commentTeaserText to data.commentTeaserAvatar
-                            }
-                            if (!data.subscriberText.isNullOrBlank()) {
-                                _uploaderSubscriberText.value = data.subscriberText
-                            }
-                            if (!data.channelAvatarUrl.isNullOrBlank()) {
-                                _channelAvatarUrl.value = data.channelAvatarUrl
-                            }
-                            currentCommentsToken = data.commentsContinuationToken
-                            if (!data.channelId.isNullOrEmpty()) {
-                                currentChannelId = data.channelId
-                            }
-                            val localSub = checkSubscribedLocally(activeBundle.uploaderUrl, activeBundle.uploaderName) ||
-                                (!data.channelId.isNullOrEmpty() && syncRepository.isSubscribedLocally(data.channelId))
-                            _isSubscribed.value = (data.isSubscribed == true) || localSub
-
-                            val isLocalLiked = syncRepository.isLikedLocally(activeBundle.videoId)
-                            val isLocalDisliked = syncRepository.isDislikedLocally(activeBundle.videoId)
-                            if (isLocalLiked || data.likeStatus == "LIKE") {
-                                _isLiked.value = true
-                                _isDisliked.value = false
-                            } else if (isLocalDisliked || data.likeStatus == "DISLIKE") {
-                                _isLiked.value = false
-                                _isDisliked.value = true
-                            }
-                            if (data.relatedVideos.isNotEmpty()) {
-                                _relatedVideos.value = (activeBundle.relatedVideos + data.relatedVideos).distinctBy { it.id }
-                                playerController.updateRelatedVideos(data.relatedVideos)
-                            }
-                            nextRelatedContinuation = data.nextContinuation
-                        }
-                    }
-
-                    syncRepository.recordLocalWatchHistory(id.katube.data.model.VideoItem(
-                        id = activeBundle.videoId,
-                        url = "https://www.youtube.com/watch?v=${activeBundle.videoId}",
-                        title = activeBundle.title,
-                        uploaderName = activeBundle.uploaderName,
-                        uploaderAvatarUrl = activeBundle.uploaderAvatarUrl,
-                        uploaderUrl = activeBundle.uploaderUrl,
-                        durationSeconds = activeBundle.durationSeconds,
-                        viewCount = activeBundle.viewCount,
-                        uploadDateText = activeBundle.uploadDateText,
-                        thumbnailUrl = activeBundle.thumbnailUrl,
-                    ))
-                } else if (activeBundle != null && activeBundle.videoId == currentVideoId) {
-                    val hasPlayableMedia = !activeBundle.selectedVideoUrl.isNullOrEmpty() ||
-                        activeBundle.selectedAudioUrl.isNotEmpty() ||
-                        !activeBundle.hlsUrl.isNullOrEmpty()
-                    if (hasPlayableMedia && _uiState.value !is WatchUiState.Success) {
-                        _uiState.value = WatchUiState.Success(activeBundle)
-                    }
-                    if (_channelAvatarUrl.value.isNullOrBlank() && !activeBundle.uploaderAvatarUrl.isNullOrBlank()) {
-                        _channelAvatarUrl.value = activeBundle.uploaderAvatarUrl
-                    }
-                    if (_uploaderSubscriberText.value.isNullOrBlank() && !activeBundle.uploaderSubscriberText.isNullOrBlank()) {
-                        _uploaderSubscriberText.value = activeBundle.uploaderSubscriberText
-                    }
-                    if (_relatedVideos.value.isEmpty() && activeBundle.relatedVideos.isNotEmpty()) {
-                        _relatedVideos.value = activeBundle.relatedVideos
-                    }
-                    if (_videoViewsText.value.isNullOrBlank() && activeBundle.viewCount > 0) {
-                        _videoViewsText.value = "${activeBundle.formattedViews} ditonton"
-                    }
-                    if (_videoUploadDateText.value.isNullOrBlank() && !activeBundle.uploadDateText.isNullOrBlank()) {
-                        _videoUploadDateText.value = activeBundle.uploadDateText
-                    }
-                }
-            }
-        }
-
-        val activeBundle = playerController.currentStreamBundle.value
-        if (activeBundle != null && activeBundle.videoId == currentVideoId && (playerController.player != null || !activeBundle.selectedVideoUrl.isNullOrEmpty())) {
-            // Video ini sedang aktif diputar! Tampilkan UI langsung dan pulihkan status Like, Dislike, Subscribe & Avatar
-            _uiState.value = WatchUiState.Success(activeBundle)
-            currentUploaderName = activeBundle.uploaderName
-            currentUploaderUrl = activeBundle.uploaderUrl.orEmpty()
-            currentChannelId = activeBundle.uploaderUrl?.substringAfterLast("/").orEmpty()
-            _isLiked.value = syncRepository.isLikedLocally(currentVideoId)
-            _isDisliked.value = syncRepository.isDislikedLocally(currentVideoId)
-            _isSubscribed.value = checkSubscribedLocally(activeBundle.uploaderUrl, activeBundle.uploaderName)
-            _relatedVideos.value = activeBundle.relatedVideos
-            _uploaderSubscriberText.value = activeBundle.uploaderSubscriberText
-            if (!activeBundle.uploaderAvatarUrl.isNullOrEmpty()) {
-                _channelAvatarUrl.value = activeBundle.uploaderAvatarUrl
-            }
-            if (_videoViewsText.value.isNullOrBlank() && activeBundle.viewCount > 0) {
-                _videoViewsText.value = "${activeBundle.formattedViews} ditonton"
-            }
-            if (_videoUploadDateText.value.isNullOrBlank() && !activeBundle.uploadDateText.isNullOrBlank()) {
-                _videoUploadDateText.value = activeBundle.uploadDateText
-            }
-            // Segera sinkronkan metadata lanjutan (views riil YouTube, avatar, subscriber, related videos)
-            watchNextJob?.cancel()
-            watchNextJob = viewModelScope.launch {
-                syncRepository.fetchWatchNextRelated(currentVideoId).onSuccess { data ->
-                    if (!data.viewCountText.isNullOrBlank()) {
-                        _videoViewsText.value = data.viewCountText
-                    }
-                    if (!data.uploadDateText.isNullOrBlank()) {
-                        _videoUploadDateText.value = data.uploadDateText
-                    }
-                    if (!data.commentCountText.isNullOrBlank()) {
-                        _commentCountText.value = data.commentCountText
-                    }
-                    if (!data.commentTeaserText.isNullOrBlank()) {
-                        _commentTeaser.value = data.commentTeaserText to data.commentTeaserAvatar
-                    }
-                    if (!data.subscriberText.isNullOrBlank()) {
-                        _uploaderSubscriberText.value = data.subscriberText
-                    }
-                    if (!data.channelAvatarUrl.isNullOrBlank()) {
-                        _channelAvatarUrl.value = data.channelAvatarUrl
-                    }
-                    currentCommentsToken = data.commentsContinuationToken
-                    if (!data.channelId.isNullOrEmpty()) {
-                        currentChannelId = data.channelId
-                    }
-                    val localSub = checkSubscribedLocally(activeBundle.uploaderUrl, activeBundle.uploaderName) ||
-                        (!data.channelId.isNullOrEmpty() && syncRepository.isSubscribedLocally(data.channelId))
-                    _isSubscribed.value = (data.isSubscribed == true) || localSub
-
-                    val isLocalLiked = syncRepository.isLikedLocally(currentVideoId)
-                    val isLocalDisliked = syncRepository.isDislikedLocally(currentVideoId)
-                    if (isLocalLiked || data.likeStatus == "LIKE") {
-                        _isLiked.value = true
-                        _isDisliked.value = false
-                    } else if (isLocalDisliked || data.likeStatus == "DISLIKE") {
-                        _isLiked.value = false
-                        _isDisliked.value = true
-                    }
-                    if (data.relatedVideos.isNotEmpty()) {
-                        _relatedVideos.value = (activeBundle.relatedVideos + data.relatedVideos).distinctBy { it.id }
-                        playerController.updateRelatedVideos(data.relatedVideos)
-                    }
-                    nextRelatedContinuation = data.nextContinuation
-                }
-            }
-            if (_comments.value.isEmpty()) {
-                loadComments()
-            }
-        } else {
-            // Rekam video ke riwayat pemutaran lokal dan YouTube
-            loadVideo(currentVideoId, addToHistory = true)
-        }
+        delay(400)
     }
 
-    private suspend fun getEffectiveMaxHeight(): Int {
-        val defaultMaxHeight = preferencesRepository.defaultQuality.first()
-        val cellularMaxHeight = preferencesRepository.cellularMaxQuality.first()
-        val isCellular = NetworkUtils.isCellular(playerController.context)
-        return if (isCellular && cellularMaxHeight > 0) {
-            if (defaultMaxHeight <= 0 || defaultMaxHeight > cellularMaxHeight) cellularMaxHeight else defaultMaxHeight
-        } else {
-            defaultMaxHeight
-        }
-    }
-
-    fun loadVideo(id: String = currentVideoId, addToHistory: Boolean = true, previewItem: VideoItem? = null) {
-        val activeBundle = playerController.currentStreamBundle.value
-        val hasPlayableMedia = activeBundle != null && (
-            !activeBundle.selectedVideoUrl.isNullOrEmpty() ||
-            activeBundle.selectedAudioUrl.isNotEmpty() ||
-            !activeBundle.hlsUrl.isNullOrEmpty()
-        )
-        if (activeBundle != null && activeBundle.videoId == id && playerController.player != null && hasPlayableMedia) {
-            currentVideoId = id
-            _uiState.value = WatchUiState.Success(activeBundle)
-            if (_relatedVideos.value.isEmpty()) {
-                _relatedVideos.value = activeBundle.relatedVideos
-            }
-            if (!activeBundle.uploaderAvatarUrl.isNullOrEmpty() && _channelAvatarUrl.value.isNullOrEmpty()) {
-                _channelAvatarUrl.value = activeBundle.uploaderAvatarUrl
-            }
-            _uploaderSubscriberText.value = activeBundle.uploaderSubscriberText
-            currentUploaderUrl = activeBundle.uploaderUrl.orEmpty()
-            currentUploaderName = activeBundle.uploaderName
-
-            // Pulihkan status suka & tidak suka langsung dari repositori
-            if (syncRepository.isLikedLocally(id)) {
-                _isLiked.value = true
-                _isDisliked.value = false
-            } else if (syncRepository.isDislikedLocally(id)) {
-                _isLiked.value = false
-                _isDisliked.value = true
-            } else {
-                _isLiked.value = false
-                _isDisliked.value = false
-            }
-
-            // Pulihkan status langganan saluran
-            _isSubscribed.value = checkSubscribedLocally(activeBundle.uploaderUrl, activeBundle.uploaderName)
-
-            // Sinkronkan data sekunder lanjutan dari YouTube di latar belakang tanpa menginterupsi pemutaran aktif
-            watchNextJob?.cancel()
-            watchNextJob = viewModelScope.launch {
-                syncRepository.fetchWatchNextRelated(id).onSuccess { data ->
-                    if (!data.viewCountText.isNullOrBlank()) {
-                        _videoViewsText.value = data.viewCountText
-                    }
-                    if (!data.uploadDateText.isNullOrBlank()) {
-                        _videoUploadDateText.value = data.uploadDateText
-                    }
-                    if (!data.commentCountText.isNullOrBlank()) {
-                        _commentCountText.value = data.commentCountText
-                    }
-                    if (!data.commentTeaserText.isNullOrBlank()) {
-                        _commentTeaser.value = data.commentTeaserText to data.commentTeaserAvatar
-                    }
-                    if (!data.subscriberText.isNullOrBlank()) {
-                        _uploaderSubscriberText.value = data.subscriberText
-                    }
-                    if (!data.channelAvatarUrl.isNullOrBlank()) {
-                        _channelAvatarUrl.value = data.channelAvatarUrl
-                    }
-                    currentCommentsToken = data.commentsContinuationToken
-                    if (!data.commentsContinuationToken.isNullOrEmpty() &&
-                        (_comments.value.isEmpty() || _comments.value.all { it.authorAvatarUrl.isNullOrEmpty() })
-                    ) {
-                        loadComments(data.commentsContinuationToken)
-                    }
-                    if (!data.channelId.isNullOrEmpty()) {
-                        currentChannelId = data.channelId
-                    }
-                    val localSub = checkSubscribedLocally(activeBundle.uploaderUrl, activeBundle.uploaderName) ||
-                        (!data.channelId.isNullOrEmpty() && syncRepository.isSubscribedLocally(data.channelId))
-                    _isSubscribed.value = (data.isSubscribed == true) || localSub
-
-                    val isLocalLiked = syncRepository.isLikedLocally(id)
-                    val isLocalDisliked = syncRepository.isDislikedLocally(id)
-                    if (isLocalLiked || data.likeStatus == "LIKE") {
-                        _isLiked.value = true
-                        _isDisliked.value = false
-                    } else if (isLocalDisliked || data.likeStatus == "DISLIKE") {
-                        _isLiked.value = false
-                        _isDisliked.value = true
-                    }
-                    if (data.relatedVideos.isNotEmpty()) {
-                        _relatedVideos.value = (activeBundle.relatedVideos + data.relatedVideos).distinctBy { it.id }
-                        playerController.updateRelatedVideos(data.relatedVideos)
-                    }
-                    nextRelatedContinuation = data.nextContinuation
-                }
-            }
-
-            loadComments()
-            return
-        }
-
-        // Hentikan seketika pemutaran video sebelumnya agar audio langsung diam (0 ms) & jaringan tidak tersedot download video lama
-        playerController.prepareForNewVideo(id)
-
-        // Sinkronkan indeks jika video yang diputar adalah bagian dari antrean aktif, pertahankan antrean pengguna
-        val qIdx = playerController.queue.value.indexOfFirst { it.id == id }
-        if (qIdx >= 0) {
-            playerController.setCurrentIndex(qIdx)
-        }
-
-        if (addToHistory && currentVideoId.isNotEmpty() && currentVideoId != id) {
-            playerController.recordHistory(currentVideoId)
-        }
-        currentVideoId = id
-        loadVideoJob?.cancel()
-        deferredSecondaryTasksJob?.cancel()
-        watchNextJob?.cancel()
-        commentsJob?.cancel()
-        autoDiscoveryJob?.cancel()
-        prefetchJob?.cancel()
-        _isLoadingComments.value = false
-        _comments.value = emptyList()
-
-        _isLiked.value = syncRepository.isLikedLocally(id)
-        _isDisliked.value = syncRepository.isDislikedLocally(id)
-        val candidateSub = previewItem?.uploaderUrl ?: previewItem?.uploaderName
-        _isSubscribed.value = if (!candidateSub.isNullOrBlank()) syncRepository.isSubscribedLocally(candidateSub) else false
-        _uploaderSubscriberText.value = null
-        _channelAvatarUrl.value = previewItem?.uploaderAvatarUrl
-        _commentTeaser.value = null
-        _commentCountText.value = null
-        _videoViewsText.value = previewItem?.formattedViews?.takeIf { it.isNotEmpty() }?.let { "$it ditonton" }
-        _videoUploadDateText.value = previewItem?.uploadDateText
-        if (previewItem == null) {
-            _relatedVideos.value = emptyList()
-        }
-        nextRelatedContinuation = null
-        currentChannelId = ""
-
-        // Tampilkan state Loading dengan preview instan agar user merasakan feedback responsif seketika (0 ms!)
-        _uiState.value = WatchUiState.Loading(previewItem)
-
-        // Segera muat komentar dan metadata lanjutan YouTube secara paralel (persis YouTube resmi)
-        // Request JSON ringan (~20KB) ini langsung menyajikan antarmuka lengkap tanpa menunggu buffer video
-        loadComments()
-        watchNextJob?.cancel()
-        watchNextJob = viewModelScope.launch {
-            syncRepository.fetchWatchNextRelated(id).onSuccess { data ->
-                if (!data.viewCountText.isNullOrBlank()) {
-                    _videoViewsText.value = data.viewCountText
-                }
-                if (!data.uploadDateText.isNullOrBlank()) {
-                    _videoUploadDateText.value = data.uploadDateText
-                }
-                if (!data.commentCountText.isNullOrBlank()) {
-                    _commentCountText.value = data.commentCountText
-                }
-                if (!data.subscriberText.isNullOrBlank()) {
-                    _uploaderSubscriberText.value = data.subscriberText
-                }
-                if (!data.channelAvatarUrl.isNullOrBlank()) {
-                    _channelAvatarUrl.value = data.channelAvatarUrl
-                }
-                currentCommentsToken = data.commentsContinuationToken
-                if (!data.commentsContinuationToken.isNullOrEmpty() &&
-                    (_comments.value.isEmpty() || _comments.value.all { it.authorAvatarUrl.isNullOrEmpty() })
-                ) {
-                    loadComments(data.commentsContinuationToken)
-                }
-                if (!data.channelId.isNullOrEmpty()) {
-                    currentChannelId = data.channelId
-                }
-                if (!data.commentTeaserText.isNullOrEmpty()) {
-                    _commentTeaser.value = data.commentTeaserText to data.commentTeaserAvatar
-                }
-                val localSub = checkSubscribedLocally(previewItem?.uploaderUrl, previewItem?.uploaderName) ||
-                    (!data.channelId.isNullOrEmpty() && syncRepository.isSubscribedLocally(data.channelId))
-                _isSubscribed.value = (data.isSubscribed == true) || localSub
-
-                val isLocalLiked = syncRepository.isLikedLocally(id)
-                val isLocalDisliked = syncRepository.isDislikedLocally(id)
-                if (isLocalLiked || data.likeStatus == "LIKE") {
-                    _isLiked.value = true
-                    _isDisliked.value = false
-                } else if (isLocalDisliked || data.likeStatus == "DISLIKE") {
-                    _isLiked.value = false
-                    _isDisliked.value = true
-                }
-                if (data.relatedVideos.isNotEmpty()) {
-                    _relatedVideos.value = (_relatedVideos.value + data.relatedVideos).distinctBy { it.id }
-                    playerController.updateRelatedVideos(data.relatedVideos)
-                }
-                nextRelatedContinuation = data.nextContinuation
-            }.onFailure {
-                // Fallback jika fetchWatchNextRelated gagal: cari video terkait berdasarkan judul/artis agar daftar rekomendasi tidak kosong
-                if (_relatedVideos.value.isEmpty()) {
-                    val query = currentUploaderName.takeIf { it.isNotBlank() } ?: previewItem?.title?.takeIf { it.isNotBlank() }.orEmpty()
-                    repository.search(query).onSuccess { list ->
-                        val fallbackItems = list.filter { it.id != id }
-                        if (fallbackItems.isNotEmpty()) {
-                            _relatedVideos.value = fallbackItems
-                            playerController.updateRelatedVideos(fallbackItems)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1. Jika bundle video ini sudah diprefetch sebelumnya, putar langsung tanpa delay ekstraksi!
-        if (prefetchedNextBundle != null && prefetchedVideoId == id) {
-            val bundle = prefetchedNextBundle!!
-            prefetchedNextBundle = null
-            prefetchedVideoId = null
-            loadVideoJob = viewModelScope.launch {
-                val effectiveMaxHeight = getEffectiveMaxHeight()
-                playerController.setIsAutoQuality(effectiveMaxHeight <= 0)
-                val shouldResume = preferencesRepository.resumePlayback.first()
-                val savedProgressMs = if (shouldResume) {
-                    syncRepository.getSavedPlaybackPosition(bundle.videoId, bundle.durationSeconds)
-                } else 0L
-                val durSec = bundle.durationSeconds
-                val isCompleted = durSec > 10L && (
-                    savedProgressMs >= (durSec - 10) * 1000L ||
-                    savedProgressMs >= (durSec * 1000L * 0.90f).toLong()
-                )
-                val finalResumeMs = if (savedProgressMs > 2500L && !isCompleted && (durSec <= 0L || savedProgressMs < (durSec - 5) * 1000L)) {
-                    savedProgressMs
-                } else 0L
-                applyAndPlayBundle(bundle, addToHistory = addToHistory, startPositionMs = finalResumeMs)
-            }
-            return
-        }
-
-        // 2. Jika ada di cache in-memory PlayerController, putar seketika 0 ms!
-        val cachedBundle = playerController.streamBundleCache[id]
-        if (cachedBundle != null) {
-            loadVideoJob = viewModelScope.launch {
-                val effectiveMaxHeight = getEffectiveMaxHeight()
-                playerController.setIsAutoQuality(effectiveMaxHeight <= 0)
-                val shouldResume = preferencesRepository.resumePlayback.first()
-                val savedProgressMs = if (shouldResume) {
-                    syncRepository.getSavedPlaybackPosition(cachedBundle.videoId, cachedBundle.durationSeconds)
-                } else 0L
-                val durSec = cachedBundle.durationSeconds
-                val isCompleted = durSec > 10L && (
-                    savedProgressMs >= (durSec - 10) * 1000L ||
-                    savedProgressMs >= (durSec * 1000L * 0.90f).toLong()
-                )
-                val finalResumeMs = if (savedProgressMs > 2500L && !isCompleted && (durSec <= 0L || savedProgressMs < (durSec - 5) * 1000L)) {
-                    savedProgressMs
-                } else 0L
-                applyAndPlayBundle(cachedBundle, addToHistory = addToHistory, startPositionMs = finalResumeMs)
-            }
-            return
-        }
-
-        // 3. Muat via network dengan alokasi penuh: semua job latar belakang lain dibatalkan agar tidak bersaing
-        prefetchJob?.cancel()
-        loadVideoJob = viewModelScope.launch {
-            val effectiveMaxHeight = getEffectiveMaxHeight()
-            playerController.setIsAutoQuality(effectiveMaxHeight <= 0)
-
-            val result = playerController.preloadStream(currentVideoId).await()
-            if (!isActive || currentVideoId != id) return@launch
-            result.fold(
-                onSuccess = { bundle ->
-                    if (!isActive || currentVideoId != id) return@fold
-                    val shouldResume = preferencesRepository.resumePlayback.first()
-                    val savedProgressMs = if (shouldResume) {
-                        syncRepository.getSavedPlaybackPosition(bundle.videoId, bundle.durationSeconds)
-                    } else 0L
-
-                    val durSec = bundle.durationSeconds
-                    val isCompleted = durSec > 10L && (
-                        savedProgressMs >= (durSec - 10) * 1000L ||
-                        savedProgressMs >= (durSec * 1000L * 0.90f).toLong()
-                    )
-                    val finalResumeMs = if (savedProgressMs > 2500L && !isCompleted && (durSec <= 0L || savedProgressMs < (durSec - 5) * 1000L)) {
-                        savedProgressMs
-                    } else 0L
-
-                    applyAndPlayBundle(bundle, addToHistory = addToHistory, startPositionMs = finalResumeMs)
-                },
-                onFailure = { error ->
-                    if (isActive && currentVideoId == id) {
-                        _uiState.value = WatchUiState.Error(
-                            error.message ?: "Gagal memuat video ini"
-                        )
-                    }
-                }
-            )
-        }
-    }
-
-    private fun applyAndPlayBundle(bundle: StreamBundle, addToHistory: Boolean = true, startPositionMs: Long = 0L) {
-        val mergedRelated = (bundle.relatedVideos + _relatedVideos.value).distinctBy { it.id }
-        val finalBundle = if (mergedRelated.isNotEmpty() && bundle.relatedVideos.size != mergedRelated.size) {
-            bundle.copy(relatedVideos = mergedRelated)
-        } else {
-            bundle
-        }
-        _uiState.value = WatchUiState.Success(finalBundle)
-        playerController.playVideo(finalBundle, addToHistory = addToHistory, startPositionMs = startPositionMs)
-
-        if (mergedRelated.isNotEmpty()) {
-            _relatedVideos.value = mergedRelated
-            playerController.updateRelatedVideos(mergedRelated)
+    fun syncWithActiveVideo(bundle: StreamBundle) {
+        if (bundle.videoId.isEmpty() || !bundle.hasPlayableMedia()) return
+        val isSameVideo = currentVideoId == bundle.videoId && _uiState.value is WatchUiState.Success
+        currentVideoId = bundle.videoId
+        // Selalu pasang WatchUiState.Success seketika agar UI (judul, channel, related) bertransisi mulus
+        // tanpa merobohkan composable tree ke skeleton lalu merakitnya kembali (mencegah glitch/tersendat visual)
+        _uiState.value = WatchUiState.Success(bundle)
+        if (!isSameVideo || _relatedVideos.value.isEmpty()) {
+            _relatedVideos.value = bundle.relatedVideos
         }
         if (!bundle.uploaderSubscriberText.isNullOrBlank()) {
             _uploaderSubscriberText.value = bundle.uploaderSubscriberText
@@ -684,99 +271,179 @@ class WatchViewModel @Inject constructor(
         }
         currentUploaderUrl = bundle.uploaderUrl.orEmpty()
         currentUploaderName = bundle.uploaderName
-        nextRelatedContinuation = null
-
-        // 1. Cek status like & dislike langsung dari cache lokal syncRepository agar instan saat re-play video
-        if (syncRepository.isLikedLocally(bundle.videoId)) {
-            _isLiked.value = true
-            _isDisliked.value = false
-        } else if (syncRepository.isDislikedLocally(bundle.videoId)) {
-            _isLiked.value = false
-            _isDisliked.value = true
-        } else {
-            _isLiked.value = false
-            _isDisliked.value = false
-        }
-
-        // Cek status langganan awal dari sinkronisasi akun
-        _isSubscribed.value = checkSubscribedLocally(bundle.uploaderUrl, bundle.uploaderName)
-
-        val playedVideo = id.katube.data.model.VideoItem(
-            id = bundle.videoId,
-            url = "https://www.youtube.com/watch?v=${bundle.videoId}",
-            title = bundle.title,
-            uploaderName = bundle.uploaderName,
-            uploaderAvatarUrl = bundle.uploaderAvatarUrl,
-            uploaderUrl = bundle.uploaderUrl,
-            durationSeconds = bundle.durationSeconds,
-            viewCount = bundle.viewCount,
-            uploadDateText = bundle.uploadDateText,
-            thumbnailUrl = bundle.thumbnailUrl,
-            playbackPositionMs = startPositionMs,
-            playbackPercent = if (bundle.durationSeconds > 0) (startPositionMs.toFloat() / (bundle.durationSeconds * 1000f)).coerceIn(0f, 1f) else 0f
-        )
-        syncRepository.recordLocalWatchHistory(playedVideo)
-
-        viewModelScope.launch {
-            val defaultSpeed = preferencesRepository.defaultSpeed.first()
-            val defaultAudioOnly = preferencesRepository.defaultAudioOnly.first()
-            if (defaultAudioOnly) {
-                playerController.setAudioOnly(true)
-            }
-            if (defaultSpeed != 1.0f) {
-                playerController.setPlaybackSpeed(defaultSpeed)
-            }
-
-            // Jaminan penyesuaian seek kedua jika player lambat merespons timeline
-            if (startPositionMs > 0L) {
-                kotlinx.coroutines.delay(350)
-                if (kotlin.math.abs(playerController.currentPositionMs.value - startPositionMs) > 2500L) {
-                    playerController.seekTo(startPositionMs)
-                }
-            }
-        }
-
         sessionPlayedVideoIds.add(bundle.videoId)
 
-        // Deteksi artis aktif dari judul atau channel untuk menjaga konsistensi putar otomatis
-        val detectedArtist = extractArtistKeyword(bundle.title, bundle.uploaderName)
-        if (!detectedArtist.isNullOrBlank()) {
-            activeArtistKeyword = detectedArtist
+        // Jika video yang sama sudah dimuat lengkap, JANGAN reload komentar atau data sekunder lagi saat perpindahan MiniPlayer <-> WatchScreen!
+        if (isSameVideo && _comments.value.isNotEmpty()) {
+            return
         }
 
-        // Pastikan komentar termuat jika sebelumnya belum terambil
-        if (_comments.value.isEmpty() && !_isLoadingComments.value) {
-            loadComments()
+        _isLiked.value = syncRepository.isLikedLocally(bundle.videoId)
+        _isDisliked.value = syncRepository.isDislikedLocally(bundle.videoId)
+        _isSubscribed.value = checkSubscribedLocally(bundle.uploaderUrl, bundle.uploaderName)
+
+        val cachedWn = syncRepository.getCachedWatchNext(bundle.videoId)
+        val cachedCm = syncRepository.getCachedComments(bundle.videoId)
+        if (cachedWn != null) {
+            applyWatchNextData(cachedWn, bundle)
+        }
+        if (!cachedCm.isNullOrEmpty() && _comments.value.isEmpty()) {
+            _comments.value = cachedCm
+            _isLoadingComments.value = false
         }
 
-        // Prefetch video berikutnya HANYA jika buffer video yang sedang diputar sudah tebal (> 15 detik)
-        // dan pemutar dalam kondisi stabil (READY & bermain)
+        // PRIORITAS MUTLAK PEMUTARAN VIDEO:
+        // Tunda muat WatchNext & Komentar sampai video benar-benar sudah berputar mulus > 1.5 detik!
+        watchNextJob?.cancel()
+        commentsJob?.cancel()
+        watchNextJob = viewModelScope.launch {
+            awaitVideoPlayingSmoothly(bundle.videoId)
+            if (currentVideoId != bundle.videoId) return@launch
+
+            if (cachedWn == null) {
+                syncRepository.fetchWatchNextRelated(bundle.videoId).onSuccess { data ->
+                    applyWatchNextData(data, bundle)
+                }
+            }
+            if (!cachedCm.isNullOrEmpty()) {
+                _comments.value = cachedCm
+                _isLoadingComments.value = false
+            } else if (_comments.value.isEmpty()) {
+                delay(300)
+                loadComments()
+            }
+        }
+    }
+
+    init {
+        // Segera pulihkan metadata & komentar instan dari cache singleton jika tersedia (0 ms render)
+        val initialCachedWatchNext = syncRepository.getCachedWatchNext(currentVideoId)
+        val initialCachedComments = syncRepository.getCachedComments(currentVideoId)
+        val activeBundle = playerController.currentStreamBundle.value
+
+        if (initialCachedWatchNext != null) {
+            applyWatchNextData(initialCachedWatchNext, activeBundle)
+        }
+        if (!initialCachedComments.isNullOrEmpty()) {
+            _comments.value = initialCachedComments
+            _isLoadingComments.value = false
+        }
+
+        viewModelScope.launch {
+            val autoplay = preferencesRepository.autoplayNext.first()
+            playerController.isAutoplayEnabled.value = autoplay
+        }
+
+        // Amati error muat video dari koordinator tunggal PlayerController
+        viewModelScope.launch {
+            playerController.playbackLoadError.collect { err ->
+                if (err != null && err.first == currentVideoId) {
+                    _uiState.value = WatchUiState.Error(err.second)
+                }
+            }
+        }
+
+        // Amati perubahan lagu yang diputar oleh PlayerController (termasuk dari autoplay background/lock screen)
+        viewModelScope.launch {
+            playerController.currentStreamBundle.collect { bundle ->
+                if (bundle != null && bundle.videoId.isNotEmpty()) {
+                    if (bundle.hasPlayableMedia()) {
+                        if (bundle.videoId != currentVideoId || _uiState.value !is WatchUiState.Success) {
+                            syncWithActiveVideo(bundle)
+                        } else {
+                            val currentSuccess = _uiState.value as? WatchUiState.Success
+                            if (currentSuccess == null || currentSuccess.bundle.selectedHeight != bundle.selectedHeight) {
+                                _uiState.value = WatchUiState.Success(bundle)
+                            }
+                        }
+                    } else if (bundle.videoId == currentVideoId) {
+                        val preview = playerController.pendingPreviewItem?.takeIf { it.id == bundle.videoId }
+                        if (_uiState.value !is WatchUiState.Loading) {
+                            _uiState.value = WatchUiState.Loading(preview)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeBundle != null && activeBundle.videoId == currentVideoId && activeBundle.hasPlayableMedia()) {
+            // Video ini sedang aktif diputar! Tampilkan UI langsung dan pulihkan status Like, Dislike, Subscribe & Avatar
+            syncWithActiveVideo(activeBundle)
+        } else if (currentVideoId.isNotBlank()) {
+            loadVideo(currentVideoId, addToHistory = true, previewItem = playerController.pendingPreviewItem?.takeIf { it.id == currentVideoId })
+        }
+    }
+
+    private suspend fun getEffectiveMaxHeight(): Int {
+        val defaultMaxHeight = preferencesRepository.defaultQuality.first()
+        val cellularMaxHeight = preferencesRepository.cellularMaxQuality.first()
+        val isCellular = NetworkUtils.isCellular(playerController.context)
+        return if (isCellular && cellularMaxHeight > 0) {
+            if (defaultMaxHeight <= 0 || defaultMaxHeight > cellularMaxHeight) cellularMaxHeight else defaultMaxHeight
+        } else {
+            defaultMaxHeight
+        }
+    }
+
+    fun loadVideo(id: String = currentVideoId, addToHistory: Boolean = true, previewItem: VideoItem? = null) {
+        if (id.isBlank()) return
+        val activeBundle = playerController.currentStreamBundle.value
+        if (activeBundle != null && activeBundle.videoId == id && activeBundle.hasPlayableMedia()) {
+            syncWithActiveVideo(activeBundle)
+            if (playerController.isPlaying.value != true &&
+                playerController.playbackState.value != androidx.media3.common.Player.STATE_BUFFERING
+            ) {
+                playerController.play()
+            }
+            return
+        }
+
+        // Batalkan semua pekerjaan data sekunder video sebelumnya agar bandwidth & CPU 100% difokuskan ke pemutaran baru
+        loadVideoJob?.cancel()
         deferredSecondaryTasksJob?.cancel()
-        deferredSecondaryTasksJob = viewModelScope.launch {
-            while (isActive) {
-                val isPlaying = playerController.isPlaying.value
-                val pos = playerController.currentPositionMs.value
-                val buf = playerController.bufferedPositionMs.value
-                val state = playerController.playbackState.value
+        watchNextJob?.cancel()
+        commentsJob?.cancel()
+        autoDiscoveryJob?.cancel()
+        prefetchJob?.cancel()
 
-                if (isPlaying && pos >= 2_000L && (buf - pos >= 15_000L) && state == androidx.media3.common.Player.STATE_READY) {
-                    break
-                }
-                delay(1000)
-            }
-
-            if (!isActive) return@launch
-
-            val bestCandidate = pickBestNextAutoplayCandidate()?.id
-            if (!bestCandidate.isNullOrEmpty()) {
-                val effectiveMaxHeight = getEffectiveMaxHeight()
-                repository.getStreamInfo(bestCandidate, maxHeight = effectiveMaxHeight).onSuccess { nextBundle ->
-                    prefetchedNextBundle = nextBundle
-                    prefetchedVideoId = bestCandidate
-                    playerController.cacheStreamBundle(nextBundle)
-                }
-            }
+        if (addToHistory && currentVideoId.isNotEmpty() && currentVideoId != id) {
+            playerController.recordHistory(currentVideoId)
         }
+        currentVideoId = id
+
+        val qIdx = playerController.queue.value.indexOfFirst { it.id == id }
+        if (qIdx >= 0) {
+            playerController.setCurrentIndex(qIdx)
+        }
+
+        val effectivePreview = previewItem ?: playerController.pendingPreviewItem?.takeIf { it.id == id }
+        commentsJob?.cancel()
+        commentsMoreJob?.cancel()
+        _isLoadingComments.value = false
+        _isLoadingMoreComments.value = false
+        _hasMoreComments.value = false
+        _commentSortMode.value = CommentSortMode.TOP
+        _comments.value = emptyList()
+        _isLiked.value = syncRepository.isLikedLocally(id)
+        _isDisliked.value = syncRepository.isDislikedLocally(id)
+        val candidateSub = effectivePreview?.uploaderUrl ?: effectivePreview?.uploaderName
+        _isSubscribed.value = if (!candidateSub.isNullOrBlank()) syncRepository.isSubscribedLocally(candidateSub) else false
+        _uploaderSubscriberText.value = null
+        _channelAvatarUrl.value = null
+        _commentTeaser.value = null
+        _commentCountText.value = null
+        _videoViewsText.value = effectivePreview?.formattedViews?.takeIf { it.isNotEmpty() }?.let { "$it ditonton" }
+        _videoUploadDateText.value = effectivePreview?.uploadDateText
+        _relatedVideos.value = emptyList()
+        nextRelatedContinuation = null
+        currentChannelId = ""
+
+        // Tampilkan state Loading ringan sebelum video berjalan (tidak ada WatchContent / gambar lain yang dimuat dulu)
+        _uiState.value = WatchUiState.Loading(effectivePreview)
+        playerController.clearPlaybackLoadError()
+
+        // Delegasikan 100% ke koordinator tunggal PlayerController (mencegah double extraction & double playVideo!)
+        playerController.prepareForNewVideo(id, previewItem = effectivePreview, addToHistory = addToHistory)
     }
 
     fun playNextVideo() {
@@ -821,7 +488,7 @@ class WatchViewModel @Inject constructor(
     private fun pickBestNextAutoplayCandidate(): VideoItem? {
         val currentSuccess = _uiState.value as? WatchUiState.Success
         val allCandidates = (_relatedVideos.value + (currentSuccess?.bundle?.relatedVideos.orEmpty()) + (playerController.currentStreamBundle.value?.relatedVideos.orEmpty()))
-            .filter { isValidVideoId(it.id) && it.id != currentVideoId }
+            .filter { it.isPureSingleVideo() && it.id != currentVideoId }
             .distinctBy { it.id }
 
         if (allCandidates.isEmpty()) return null
@@ -983,34 +650,123 @@ class WatchViewModel @Inject constructor(
         playerController.play()
     }
 
-    fun loadComments(forcedToken: String? = null) {
+    fun setCommentSortMode(mode: CommentSortMode) {
+        if (_commentSortMode.value == mode && _comments.value.isNotEmpty()) return
+        commentsMoreJob?.cancel()
+        _isLoadingMoreComments.value = false
+        _commentSortMode.value = mode
+        loadComments(sortMode = mode)
+    }
+
+    fun autoRefreshComments() {
+        val videoId = currentVideoId
+        val sortMode = _commentSortMode.value
+        if (videoId.isEmpty() || _isLoadingComments.value || _isLoadingMoreComments.value) return
+        if (!syncRepository.shouldAutoRefreshComments(videoId, sortMode)) return
+        loadComments(forceRefresh = true, sortMode = sortMode, silentRefresh = true)
+    }
+
+    fun loadMoreComments() {
+        val videoId = currentVideoId
+        val sortMode = _commentSortMode.value
+        if (
+            videoId.isEmpty() ||
+            _isLoadingComments.value ||
+            _isLoadingMoreComments.value ||
+            !syncRepository.hasMoreComments(videoId, sortMode)
+        ) return
+
+        commentsMoreJob?.cancel()
+        commentsMoreJob = viewModelScope.launch {
+            _isLoadingMoreComments.value = true
+            try {
+                syncRepository.fetchMoreComments(videoId, sortMode).onSuccess { newItems ->
+                    if (currentVideoId == videoId && _commentSortMode.value == sortMode) {
+                        if (newItems.isNotEmpty()) {
+                            val combined = (_comments.value + newItems).distinctBy { it.id }
+                            _comments.value = syncRepository.mergeUserAndRemoteComments(videoId, combined)
+                        }
+                        _hasMoreComments.value = syncRepository.hasMoreComments(videoId, sortMode)
+                    }
+                }
+            } finally {
+                _isLoadingMoreComments.value = false
+            }
+        }
+    }
+
+    fun loadComments(
+        forcedToken: String? = null,
+        forceRefresh: Boolean = false,
+        sortMode: CommentSortMode = _commentSortMode.value,
+        silentRefresh: Boolean = false,
+        onResult: ((Boolean, String) -> Unit)? = null,
+    ) {
         if (currentVideoId.isEmpty()) return
         val videoId = currentVideoId
         val tokenToUse = forcedToken ?: currentCommentsToken
         val localUserComments = syncRepository.getUserCommentsLocally(videoId)
-        if (localUserComments.isNotEmpty() && _comments.value.isEmpty()) {
+        val cached = if (!forceRefresh) syncRepository.getCachedComments(videoId, sortMode) else null
+        if (cached != null && forcedToken == null && !forceRefresh) {
+            _comments.value = syncRepository.mergeUserAndRemoteComments(videoId, cached)
+            _hasMoreComments.value = syncRepository.hasMoreComments(videoId, sortMode)
+            _isLoadingComments.value = false
+            // Auto-refresh otomatis di latar belakang bila komentar sudah pernah dimuat
+            if (syncRepository.shouldAutoRefreshComments(videoId, sortMode)) {
+                loadComments(forceRefresh = true, sortMode = sortMode, silentRefresh = true)
+            }
+            return
+        } else if (localUserComments.isNotEmpty() && _comments.value.isEmpty()) {
             _comments.value = localUserComments
         }
         commentsJob?.cancel()
         commentsJob = viewModelScope.launch {
             _isLoadingComments.value = true
-            // 1. Coba ambil dari syncRepository.fetchComments (InnerTube resmi, avatar asli pengguna)
-            val syncResult = syncRepository.fetchComments(videoId, tokenToUse)
+            // 1. Coba ambil dari syncRepository.fetchComments (InnerTube resmi sesuai mode sortir Teratas/Terbaru)
+            val syncResult = syncRepository.fetchComments(
+                videoId = videoId,
+                continuationToken = tokenToUse,
+                forceRefresh = forceRefresh,
+                sortMode = sortMode,
+            )
             val fetchedList = syncResult.getOrNull().orEmpty()
-            if (syncResult.isSuccess && fetchedList.isNotEmpty()) {
-                val merged = (localUserComments + fetchedList).distinctBy { it.id }
-                _comments.value = merged
+            if (syncResult.isSuccess && (fetchedList.isNotEmpty() || sortMode == CommentSortMode.NEWEST)) {
+                val previous = _comments.value
+                val baseList = if (silentRefresh && previous.size > fetchedList.size) {
+                    (fetchedList + previous).distinctBy { it.id }
+                } else {
+                    fetchedList
+                }
+                val merged = syncRepository.mergeUserAndRemoteComments(videoId, baseList)
+                if (currentVideoId == videoId && _commentSortMode.value == sortMode) {
+                    _comments.value = merged
+                    _hasMoreComments.value = syncRepository.hasMoreComments(videoId, sortMode)
+                }
+                syncRepository.cacheComments(videoId, merged, sortMode)
                 _isLoadingComments.value = false
+                onResult?.invoke(true, "Komentar diperbarui")
             } else {
                 // 2. Fallback ke repository.getComments (NewPipe)
                 repository.getComments(videoId).fold(
                     onSuccess = { list ->
-                        val merged = (localUserComments + list).distinctBy { it.id }
-                        _comments.value = merged
+                        val previous = _comments.value
+                        val baseList = if (silentRefresh && previous.size > list.size) {
+                            (list + previous).distinctBy { it.id }
+                        } else {
+                            list
+                        }
+                        val merged = syncRepository.mergeUserAndRemoteComments(videoId, baseList)
+                        if (currentVideoId == videoId && _commentSortMode.value == sortMode) {
+                            _comments.value = merged
+                            _hasMoreComments.value = false
+                        }
+                        syncRepository.cacheComments(videoId, merged, sortMode)
                         _isLoadingComments.value = false
+                        onResult?.invoke(true, "Komentar diperbarui")
                     },
-                    onFailure = {
+                    onFailure = { err ->
                         _isLoadingComments.value = false
+                        onResult?.invoke(false, err.message ?: "Gagal memperbarui komentar")
                     }
                 )
             }
@@ -1022,38 +778,86 @@ class WatchViewModel @Inject constructor(
         if (trimmed.isEmpty() || currentVideoId.isEmpty()) return
         val videoId = currentVideoId
         viewModelScope.launch {
-            val account = authRepository.account.first()
-            val authorName = if (account.isLoggedIn && account.displayName.isNotBlank()) {
-                account.displayName
-            } else {
-                "Anda"
-            }
-            val authorAvatar = if (account.isLoggedIn) account.avatarUrl else null
-            val newComment = CommentItem(
-                id = "user_${System.currentTimeMillis()}",
-                authorName = authorName,
-                authorAvatarUrl = authorAvatar,
-                text = trimmed,
-                uploadDateText = "Baru saja",
-                likeCount = 0,
-                isUserComment = true
+            syncRepository.postComment(videoId, trimmed).fold(
+                onSuccess = { posted ->
+                    if (currentVideoId == videoId) {
+                        val updated = listOf(posted) + _comments.value.filter { it.id != posted.id }
+                        _comments.value = updated
+                        _commentTeaser.value = posted.text to posted.authorAvatarUrl
+                        syncRepository.cacheComments(videoId, updated, _commentSortMode.value)
+                    } else {
+                        val mode = _commentSortMode.value
+                        val cached = syncRepository.getCachedComments(videoId, mode).orEmpty()
+                        syncRepository.cacheComments(videoId, listOf(posted) + cached.filter { it.id != posted.id }, mode)
+                    }
+                    onResult?.invoke(true, "Komentar berhasil dikirim")
+                },
+                onFailure = { err ->
+                    onResult?.invoke(false, err.message ?: "Gagal mengirim komentar ke YouTube")
+                }
             )
-            syncRepository.saveUserCommentLocally(videoId, newComment)
-            _comments.value = listOf(newComment) + _comments.value.filter { it.id != newComment.id }
-            _commentTeaser.value = newComment.text to newComment.authorAvatarUrl
-            syncRepository.postComment(videoId, trimmed)
-            onResult?.invoke(true, "Komentar berhasil dikirim")
+        }
+    }
+
+    fun editComment(commentId: String, newText: String, onResult: ((Boolean, String) -> Unit)? = null) {
+        val trimmed = newText.trim()
+        if (commentId.isEmpty() || trimmed.isEmpty() || currentVideoId.isEmpty()) return
+        val videoId = currentVideoId
+        viewModelScope.launch {
+            syncRepository.editComment(videoId, commentId, trimmed).fold(
+                onSuccess = { updatedComment ->
+                    if (currentVideoId == videoId) {
+                        val nextList = _comments.value.map {
+                            if (it.id == commentId || it.id == updatedComment.id) updatedComment else it
+                        }
+                        _comments.value = nextList
+                        if (nextList.firstOrNull()?.id == updatedComment.id) {
+                            _commentTeaser.value = updatedComment.text to updatedComment.authorAvatarUrl
+                        }
+                        syncRepository.cacheComments(videoId, nextList, _commentSortMode.value)
+                    }
+                    onResult?.invoke(true, "Komentar berhasil diperbarui")
+                },
+                onFailure = { err ->
+                    onResult?.invoke(false, err.message ?: "Gagal mengedit komentar")
+                }
+            )
         }
     }
 
     fun deleteComment(commentId: String, onResult: ((Boolean, String) -> Unit)? = null) {
         if (commentId.isEmpty() || currentVideoId.isEmpty()) return
         val videoId = currentVideoId
-        syncRepository.deleteUserCommentLocally(videoId, commentId)
-        _comments.value = _comments.value.filter { it.id != commentId }
         viewModelScope.launch {
-            syncRepository.deleteComment(commentId)
-            onResult?.invoke(true, "Komentar dihapus")
+            syncRepository.deleteComment(videoId, commentId).fold(
+                onSuccess = {
+                    if (currentVideoId == videoId) {
+                        val remaining = _comments.value.filter { it.id != commentId }
+                        _comments.value = remaining
+                        _commentTeaser.value = remaining.firstOrNull()?.let { it.text to it.authorAvatarUrl }
+                        syncRepository.cacheComments(videoId, remaining, _commentSortMode.value)
+                    }
+                    onResult?.invoke(true, "Komentar dihapus")
+                },
+                onFailure = { err ->
+                    onResult?.invoke(false, err.message ?: "Gagal menghapus komentar")
+                }
+            )
+        }
+    }
+
+    val likedCommentIds: StateFlow<Set<String>> = syncRepository.likedCommentIds
+    val dislikedCommentIds: StateFlow<Set<String>> = syncRepository.dislikedCommentIds
+
+    fun toggleCommentLike(commentId: String) {
+        viewModelScope.launch {
+            syncRepository.toggleCommentLike(commentId)
+        }
+    }
+
+    fun toggleCommentDislike(commentId: String) {
+        viewModelScope.launch {
+            syncRepository.toggleCommentDislike(commentId)
         }
     }
 
@@ -1101,6 +905,7 @@ class WatchViewModel @Inject constructor(
         val target = !current
         _isLiked.value = target
         if (target) _isDisliked.value = false
+        syncRepository.updateCachedLikeStatus(videoId, if (target) "LIKE" else "INDIFFERENT")
 
         viewModelScope.launch {
             val res = if (target) {
@@ -1114,6 +919,7 @@ class WatchViewModel @Inject constructor(
                 },
                 onFailure = { err ->
                     _isLiked.value = current
+                    syncRepository.updateCachedLikeStatus(videoId, if (current) "LIKE" else "INDIFFERENT")
                     onResult?.invoke(false, err.message ?: "Gagal memperbarui status suka")
                 }
             )
@@ -1127,6 +933,7 @@ class WatchViewModel @Inject constructor(
         val target = !current
         _isDisliked.value = target
         if (target) _isLiked.value = false
+        syncRepository.updateCachedLikeStatus(videoId, if (target) "DISLIKE" else "INDIFFERENT")
 
         viewModelScope.launch {
             val res = if (target) {
@@ -1140,6 +947,7 @@ class WatchViewModel @Inject constructor(
                 },
                 onFailure = { err ->
                     _isDisliked.value = current
+                    syncRepository.updateCachedLikeStatus(videoId, if (current) "DISLIKE" else "INDIFFERENT")
                     onResult?.invoke(false, err.message ?: "Gagal memperbarui status tidak suka")
                 }
             )
@@ -1152,6 +960,7 @@ class WatchViewModel @Inject constructor(
         val current = _isSubscribed.value
         val target = !current
         _isSubscribed.value = target
+        syncRepository.updateCachedSubscribeStatus(currentVideoId, target)
 
         viewModelScope.launch {
             val res = if (target) {
@@ -1171,6 +980,7 @@ class WatchViewModel @Inject constructor(
                 },
                 onFailure = { err ->
                     _isSubscribed.value = current
+                    syncRepository.updateCachedSubscribeStatus(currentVideoId, current)
                     onResult?.invoke(false, err.message ?: "Gagal mengubah status langganan")
                 }
             )
@@ -1199,6 +1009,18 @@ class WatchViewModel @Inject constructor(
 
     fun setPlaybackSpeed(speed: Float) {
         playerController.setPlaybackSpeed(speed)
+    }
+
+    fun setSubtitleTextSize(size: String) {
+        viewModelScope.launch {
+            preferencesRepository.setSubtitleTextSize(size)
+        }
+    }
+
+    fun setSubtitleStyleMode(style: String) {
+        viewModelScope.launch {
+            preferencesRepository.setSubtitleStyleMode(style)
+        }
     }
 
     override fun onCleared() {

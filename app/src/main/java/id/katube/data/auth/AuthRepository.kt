@@ -8,8 +8,10 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import dagger.hilt.android.qualifiers.ApplicationContext
 import id.katube.data.model.GoogleAccount
 import id.katube.data.preferences.dataStore
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -49,7 +51,10 @@ class AuthRepository @Inject constructor(
     val isLoggedIn: Flow<Boolean> = account.map { it.isLoggedIn }
 
     init {
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            android.util.Log.w("AuthRepository", "Account observer error ignored", throwable)
+        }
+        CoroutineScope(Dispatchers.IO + SupervisorJob() + handler).launch {
             account.collect { acc ->
                 id.katube.core.network.OkHttpDownloader.currentCookies = if (acc.isLoggedIn) acc.cookies else ""
             }

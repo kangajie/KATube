@@ -21,6 +21,12 @@ object NetworkUtils {
      */
     fun getOptimalAutoResolution(context: Context): Int {
         return try {
+            val isCell = isCellular(context)
+            val realBps = AdaptiveBandwidthTracker.getEstimatedBitrateBps()
+            if (realBps > 0L) {
+                return AdaptiveBandwidthTracker.recommendHeightForBitrateBps(realBps, isCellular = isCell)
+            }
+
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return 360
             val network = cm.activeNetwork ?: return 360
             val caps = cm.getNetworkCapabilities(network) ?: return 360
@@ -30,8 +36,8 @@ object NetworkUtils {
             when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> {
-                    // Di Wi-Fi / LAN: Default 480p sangat lancar tanpa beban, 720p jika koneksi sangat cepat
-                    if (bandwidthKbps > 8000) 720 else if (bandwidthKbps in 1..2500) 360 else 480
+                    // Awal konservatif-optimal sebelum sampel throughput nyata masuk (naik otomatis via DASH)
+                    if (bandwidthKbps in 1..2500) 360 else 480
                 }
 
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {

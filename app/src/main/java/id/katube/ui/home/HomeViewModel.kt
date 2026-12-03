@@ -1,17 +1,27 @@
 package id.katube.ui.home
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import id.katube.data.auth.AuthRepository
+import id.katube.data.cache.FeedCacheManager
 import id.katube.data.extractor.YouTubeRepository
+import id.katube.data.local.history.WatchHistoryDao
 import id.katube.data.model.VideoItem
 import id.katube.data.sync.YouTubeSyncRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 sealed interface HomeUiState {
@@ -22,9 +32,11 @@ sealed interface HomeUiState {
 
 @HiltViewModel
 class HomeViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val repository: YouTubeRepository,
     private val authRepository: AuthRepository,
     private val syncRepository: YouTubeSyncRepository,
+    private val watchHistoryDao: WatchHistoryDao,
 ) : ViewModel() {
 
     val categories = listOf(
@@ -51,40 +63,158 @@ class HomeViewModel @Inject constructor(
     private val _isLoadingMore = MutableStateFlow(false)
     val isLoadingMore: StateFlow<Boolean> = _isLoadingMore.asStateFlow()
 
+    companion object {
+        private const val HOME_MAX_AGE_DAYS = 14
+
+        private val FRESH_DISCOVERY_TOPICS = listOf(
+            "video terbaru hari ini indonesia",
+            "lagu single pop indonesia terbaru official",
+            "berita terkini hari ini indonesia",
+            "review gadget teknologi AI terbaru",
+            "podcast obrolan indonesia terbaru hari ini",
+            "gaming mobile legends roblox indonesia terbaru",
+            "musik koplo dangdut single rilis terbaru",
+            "tutorial oprek android elektronik terbaru",
+            "vlog kuliner travel indonesia terbaru",
+            "highlight sepak bola timnas terbaru hari ini",
+            "film dokumenter edukasi sains terbaru",
+            "komedi hiburan viral terbaru indonesia",
+            "otomotif review motor mobil terbaru indonesia",
+            "lagu akustik indie indonesia single baru",
+        )
+    }
+
     private val allVideos = mutableListOf<VideoItem>()
     private val categoryCache = mutableMapOf<String, List<VideoItem>>()
     private var currentPageIndex = 0
     private var isCurrentlyLoadingMore = false
     private var homeContinuationToken: String? = null
-    private var refreshRotationIndex = 0
+    private var refreshRotationIndex = ((System.currentTimeMillis() / 1000L) % 97L).toInt()
+
+    private val homeLoadMutex = Mutex()
+    private var lastAccountSignature: String? = null
+    private val sessionLoadedCategories = mutableSetOf<String>()
 
     init {
-        viewModelScope.launch {
-            authRepository.account.collect {
-                // Saat login status berubah, otomatis muat ulang beranda
-                loadCategoryInternal(_selectedCategory.value)
+        // Pulihkan feed beranda tersimpan 0 ms sambil langsung menyingkirkan video lama & channel subscribe
+        val cached = FeedCacheManager.loadHomeFeed(context, "Semua")
+        if (!cached.isNullOrEmpty()) {
+            val excludedKeys = loadExcludedChannelKeys()
+            val sanitized = HomeRecommendationEngine.sanitizeHomeVideos(
+                videos = cached,
+                category = "Semua",
+                maxMixCards = 1,
+                maxLiveCards = 2,
+                excludedChannelKeys = excludedKeys,
+                maxAgeDays = HOME_MAX_AGE_DAYS,
+            )
+            if (sanitized.isNotEmpty()) {
+                allVideos.clear()
+                allVideos.addAll(sanitized)
+                categoryCache["Semua"] = sanitized
+                _uiState.value = HomeUiState.Success(sanitized)
             }
         }
 
-        // Pantau pembaruan real-time feed beranda personal dari repositori sinkronisasi
         viewModelScope.launch {
-            syncRepository.homeFeed.collect { feed ->
-                val account = authRepository.account.first()
-                if (account.isLoggedIn && _selectedCategory.value == "Semua" && feed.isNotEmpty()) {
-                    if (allVideos.isEmpty()) {
+            authRepository.account.collect { account ->
+                val signature = "${account.isLoggedIn}:${account.email}:${account.cookies.isNotBlank()}"
+                val accountChanged = lastAccountSignature != null && lastAccountSignature != signature
+                lastAccountSignature = signature
+                loadCategoryInternal(
+                    category = _selectedCategory.value,
+                    isRefresh = accountChanged,
+                    silent = accountChanged && allVideos.isNotEmpty(),
+                )
+            }
+        }
+
+        // Jika daftar langganan baru selesai disinkronkan di latar belakang, segera saring ulang video beranda yang terlanjur tampil
+        viewModelScope.launch {
+            syncRepository.subscribedChannels.collect { subs ->
+                if (subs.isNotEmpty() && allVideos.isNotEmpty()) {
+                    val excludedKeys = loadExcludedChannelKeys()
+                    val filtered = HomeRecommendationEngine.sanitizeHomeVideos(
+                        videos = allVideos.toList(),
+                        category = _selectedCategory.value,
+                        maxMixCards = if (_selectedCategory.value == "Semua") 1 else 0,
+                        maxLiveCards = if (_selectedCategory.value == "Semua") 2 else 0,
+                        excludedChannelKeys = excludedKeys,
+                        maxAgeDays = HOME_MAX_AGE_DAYS,
+                    )
+                    if (filtered.size != allVideos.size) {
                         allVideos.clear()
-                        allVideos.addAll(feed)
-                        _uiState.value = HomeUiState.Success(allVideos.toList())
+                        allVideos.addAll(filtered)
+                        categoryCache[_selectedCategory.value] = filtered
+                        _uiState.value = HomeUiState.Success(filtered)
                     }
                 }
             }
         }
+
+        // Jika sinkronisasi feed akun selesai di latar belakang dan Beranda masih kosong, bangun dari kandidat tersaring
+        viewModelScope.launch {
+            syncRepository.homeFeed.collect { feed ->
+                val account = authRepository.account.first()
+                if (account.isLoggedIn && _selectedCategory.value == "Semua" && feed.isNotEmpty() && allVideos.isEmpty()) {
+                    val profile = loadUserActivityProfile()
+                    val excludedKeys = loadExcludedChannelKeys()
+                    val seenIds = FeedCacheManager.loadShownHomeIds(context)
+                    val tagged = feed.filter { !it.isShortVideo() }.map { TaggedHomeCandidate(it, HomeCandidateSource.HOME_PERSONAL) }
+                    val processed = HomeRecommendationEngine.assemblePersonalizedFeed(
+                        candidates = tagged,
+                        profile = profile,
+                        category = "Semua",
+                        maxMixCards = 1,
+                        maxLiveCards = 2,
+                        excludedChannelKeys = excludedKeys,
+                        maxAgeDays = HOME_MAX_AGE_DAYS,
+                        previouslyShownIds = seenIds,
+                    )
+                    if (processed.isNotEmpty()) {
+                        allVideos.clear()
+                        allVideos.addAll(processed)
+                        categoryCache["Semua"] = processed
+                        _uiState.value = HomeUiState.Success(processed)
+                    }
+                }
+            }
+        }
+
+    }
+
+    private fun loadExcludedChannelKeys(): Set<String> {
+        return HomeRecommendationEngine.buildExcludedChannelKeys(
+            subscribedChannels = syncRepository.subscribedChannels.value,
+            subscriptionFeed = syncRepository.subscriptionFeed.value,
+        )
+    }
+
+    private suspend fun loadUserActivityProfile(): UserInterestProfile {
+        val localHistory = withContext(Dispatchers.IO) {
+            try {
+                watchHistoryDao.getRecent(40).map { it.toVideoItem() }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        val mergedHistory = (syncRepository.watchHistory.value + localHistory).distinctBy { it.id }
+        // Jangan masukkan daftar subscribe & nama channel ke profil Beranda agar Beranda fokus video baru non-langganan
+        return HomeRecommendationEngine.buildInterestProfile(
+            watchHistory = mergedHistory,
+            subscribedChannels = emptyList(),
+            includeUploaderQueries = false,
+        )
     }
 
     fun removeVideo(videoId: String) {
         val current = _uiState.value
         if (current is HomeUiState.Success) {
-            _uiState.value = HomeUiState.Success(current.videos.filter { it.id != videoId })
+            val updated = current.videos.filter { it.id != videoId }
+            allVideos.clear()
+            allVideos.addAll(updated)
+            categoryCache[_selectedCategory.value] = updated
+            _uiState.value = HomeUiState.Success(updated)
         }
     }
 
@@ -106,142 +236,312 @@ class HomeViewModel @Inject constructor(
     suspend fun refreshSuspend() {
         _isRefreshing.value = true
         try {
-            loadCategoryInternal(_selectedCategory.value, isRefresh = true)
+            loadCategoryInternal(_selectedCategory.value, isRefresh = true, silent = false)
         } finally {
             _isRefreshing.value = false
         }
     }
 
-    private suspend fun loadCategoryInternal(category: String, isRefresh: Boolean = false) {
-        // Cek in-memory cache kategori: jika ada data dan bukan pull-to-refresh, tampilkan langsung instan 0 ms
-        val cachedCategory = categoryCache[category]
-        if (!isRefresh && !cachedCategory.isNullOrEmpty()) {
-            allVideos.clear()
-            allVideos.addAll(cachedCategory)
-            _uiState.value = HomeUiState.Success(allVideos.toList())
-            return
-        }
+    private suspend fun loadCategoryInternal(
+        category: String,
+        isRefresh: Boolean = false,
+        silent: Boolean = false,
+    ) {
+        if (silent && homeLoadMutex.isLocked) return
 
-        if (!isRefresh && allVideos.isEmpty()) {
-            _uiState.value = HomeUiState.Loading
-        }
-        currentPageIndex = 0
-
-        val account = authRepository.account.first()
-        val isUserLoggedIn = account.isLoggedIn && account.cookies.isNotBlank()
-
-        if (isUserLoggedIn && category == "Semua") {
-            if (!isRefresh && allVideos.isNotEmpty()) {
-                _uiState.value = HomeUiState.Success(allVideos.toList())
-                return
+        homeLoadMutex.lock()
+        try {
+            val excludedKeys = loadExcludedChannelKeys()
+            val seenHomeIds = FeedCacheManager.loadShownHomeIds(context)
+            val cachedRaw = categoryCache[category] ?: FeedCacheManager.loadHomeFeed(context, category)
+            val cachedSanitized = cachedRaw?.let {
+                HomeRecommendationEngine.sanitizeHomeVideos(
+                    videos = it,
+                    category = category,
+                    maxMixCards = if (category == "Semua") 1 else 0,
+                    maxLiveCards = if (category == "Semua") 2 else 0,
+                    excludedChannelKeys = excludedKeys,
+                    maxAgeDays = HOME_MAX_AGE_DAYS,
+                )
             }
 
-            // Saat refresh, gunakan continuation token yang ada untuk memuat video rekomendasi halaman berikutnya
-            // sehingga tampilan beranda berganti dengan video-video baru (persis seperti YouTube resmi saat ditarik/pull to refresh)
-            val tokenToUse = if (isRefresh && homeContinuationToken != null) homeContinuationToken else null
-            var syncResult = syncRepository.fetchHomeFeed(account.cookies, continuationToken = tokenToUse)
-            var pair = syncResult.getOrNull()
-            var feedVideos = pair?.first.orEmpty().filter { it.id.isNotEmpty() }
+            val wasLoadedInSession = category in sessionLoadedCategories
+            sessionLoadedCategories.add(category)
 
-            // Jika token kelanjutan gagal/kosong, minta feed baru dari YouTube
-            if (feedVideos.isEmpty()) {
-                syncResult = syncRepository.fetchHomeFeed(account.cookies, continuationToken = null)
-                pair = syncResult.getOrNull()
-                feedVideos = pair?.first.orEmpty().filter { it.id.isNotEmpty() }
+            if (!isRefresh && !cachedSanitized.isNullOrEmpty()) {
+                val keepCurrentInMemory = _selectedCategory.value == category && allVideos.isNotEmpty()
+                if (!keepCurrentInMemory) {
+                    allVideos.clear()
+                    allVideos.addAll(cachedSanitized)
+                }
+                val displayed = allVideos.toList()
+                categoryCache[category] = displayed
+                _uiState.value = HomeUiState.Success(displayed)
+
+                // Beranda tidak boleh auto-refresh sendiri setelah tampil; refresh hanya atas aksi user/ganti akun
+                val cacheAgeMs = FeedCacheManager.getHomeFeedAgeMs(category)
+                if (!HomeRefreshPolicy.shouldAutoRefreshOnLoad(
+                        isExplicitRefresh = false,
+                        wasLoadedInSession = wasLoadedInSession,
+                        hasCachedContent = true,
+                        cacheAgeMs = cacheAgeMs,
+                    )
+                ) {
+                    return
+                }
+            } else if (!isRefresh && !silent) {
+                // Bersihkan daftar kategori lama saat berpindah ke tab yang belum punya cache
+                allVideos.clear()
             }
 
-            homeContinuationToken = pair?.second
+            val showLoading = !isRefresh && !silent && allVideos.isEmpty()
+            if (showLoading) {
+                _uiState.value = HomeUiState.Loading
+            }
+            if (!silent) {
+                currentPageIndex = 0
+            }
 
-            if (feedVideos.isNotEmpty()) {
-                // Jika saat refresh YouTube mengembalikan sebagian video yang sama, acak urutan atau prioritaskan video segar
-                val finalFeed = if (isRefresh && allVideos.isNotEmpty()) {
-                    val freshVideos = feedVideos.filter { fv -> allVideos.none { it.id == fv.id } }
-                    if (freshVideos.isNotEmpty()) {
-                        freshVideos + feedVideos.filter { fv -> freshVideos.none { it.id == fv.id } }
-                    } else {
-                        feedVideos.shuffled()
+            val account = authRepository.account.first()
+            val isUserLoggedIn = account.isLoggedIn && account.cookies.isNotBlank()
+
+            if (category == "Semua") {
+                val previousIds = (allVideos.map { it.id } + seenHomeIds).toSet()
+                val profile = loadUserActivityProfile()
+                refreshRotationIndex++
+                val forceFreshSearch = isRefresh && !silent
+
+                val collectedCandidates = coroutineScope {
+                    val out = mutableListOf<TaggedHomeCandidate>()
+
+                    // 1. Penemuan video terbaru berdasarkan waktu upload nyata (Upload Date `CAISAhAB`) di berbagai topik segar & minat
+                    val baseFreshTopics = buildRotatingDiscoveryQueries(profile, refreshRotationIndex)
+                    val newestSearchDeferreds = baseFreshTopics.take(2).map { query ->
+                        async(Dispatchers.IO) {
+                            syncRepository.fetchNewestSearchVideos(query).getOrNull()
+                                ?.videos
+                                .orEmpty()
+                                .filter { !it.isMix && !it.isShortVideo() && it.durationSeconds >= 65L }
+                                .map { TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH) }
+                        }
                     }
-                } else {
-                    feedVideos
+
+                    // 2. Pencarian topik berotasi lain (relevan terbaru minggu ini) untuk variasi agar tidak itu-itu saja
+                    val variedSearchDeferreds = baseFreshTopics.drop(2).take(2).map { query ->
+                        async(Dispatchers.IO) {
+                            repository.search(query, forceRefresh = forceFreshSearch).getOrNull()
+                                .orEmpty()
+                                .filter { !it.isMix && !it.isShortVideo() }
+                                .map { TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH) }
+                        }
+                    }
+
+                    // 3. Trending terbaru (hanya yg benar-benar baru & bukan channel subscribe)
+                    val trendingDeferred = async(Dispatchers.IO) {
+                        repository.getTrending(forceRefresh = forceFreshSearch).getOrNull()
+                            .orEmpty()
+                            .filter { !it.isMix && !it.isShortVideo() }
+                            .map { TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH) }
+                    }
+
+                    // 4. Feed personal YouTube (disaring ketat agar hanya menyumbang video non-subscribe yang masih baru)
+                    val homeDeferred = async(Dispatchers.IO) {
+                        if (!isUserLoggedIn) return@async emptyList<TaggedHomeCandidate>()
+                        val tokenToUse = if (isRefresh && homeContinuationToken != null) homeContinuationToken else null
+                        var syncRes = syncRepository.fetchHomeFeed(account.cookies, continuationToken = tokenToUse)
+                        var pair = syncRes.getOrNull()
+                        var items = pair?.first.orEmpty().filter { it.id.isNotEmpty() && !it.isShortVideo() }
+                        if (items.isEmpty() && tokenToUse != null) {
+                            syncRes = syncRepository.fetchHomeFeed(account.cookies, continuationToken = null)
+                            pair = syncRes.getOrNull()
+                            items = pair?.first.orEmpty().filter { it.id.isNotEmpty() && !it.isShortVideo() }
+                        }
+                        if (pair?.second != null) {
+                            homeContinuationToken = pair.second
+                        }
+                        items.map { TaggedHomeCandidate(it, HomeCandidateSource.HOME_PERSONAL) }
+                    }
+
+                    // 5. Maksimal 1 seed watch-next berotasi untuk variasi topik terkait terbaru
+                    val relatedDeferred = async(Dispatchers.IO) {
+                        val seedId = if (profile.recentSeedIds.isNotEmpty()) {
+                            profile.recentSeedIds[refreshRotationIndex % profile.recentSeedIds.size]
+                        } else null
+                        if (seedId.isNullOrBlank()) return@async emptyList<TaggedHomeCandidate>()
+                        syncRepository.fetchWatchNextRelated(seedId).getOrNull()
+                            ?.relatedVideos
+                            .orEmpty()
+                            .filter { !it.isShortVideo() }
+                            .map { TaggedHomeCandidate(it, HomeCandidateSource.WATCH_NEXT_RELATED) }
+                    }
+
+                    // 6. Siaran langsung (Live Streaming) aktif sesuai minat & populer Indonesia
+                    val liveQueries = getLiveSearchQueries(page = refreshRotationIndex, profile = profile).take(2)
+                    val liveDeferred = async(Dispatchers.IO) {
+                        syncRepository.fetchLiveStreams(liveQueries, account.cookies).getOrNull()
+                            .orEmpty()
+                            .filter { !it.isShortVideo() }
+                            .map { TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH) }
+                    }
+
+                    newestSearchDeferreds.awaitAll().forEach { out.addAll(it) }
+                    variedSearchDeferreds.awaitAll().forEach { out.addAll(it) }
+                    out.addAll(trendingDeferred.await())
+                    out.addAll(homeDeferred.await())
+                    out.addAll(relatedDeferred.await())
+                    out.addAll(liveDeferred.await())
+
+                    if (out.isEmpty()) {
+                        val fallbackCached = syncRepository.homeFeed.value.filter { !it.isShortVideo() }
+                        out.addAll(fallbackCached.map { TaggedHomeCandidate(it, HomeCandidateSource.HOME_PERSONAL) })
+                    }
+
+                    out
                 }
 
-                allVideos.clear()
-                allVideos.addAll(finalFeed)
-                categoryCache[category] = allVideos.toList()
-                _uiState.value = HomeUiState.Success(allVideos.toList())
+                if (collectedCandidates.isNotEmpty()) {
+                    var assembled = HomeRecommendationEngine.assemblePersonalizedFeed(
+                        candidates = collectedCandidates,
+                        profile = profile,
+                        category = "Semua",
+                        maxMixCards = 1,
+                        maxLiveCards = 2,
+                        excludedChannelKeys = excludedKeys,
+                        maxAgeDays = HOME_MAX_AGE_DAYS,
+                        previouslyShownIds = previousIds,
+                    )
+
+                    if (isRefresh && !silent && previousIds.isNotEmpty() && assembled.isNotEmpty()) {
+                        val unseenSingles = assembled.filter { !it.isMix && !it.isLive && it.id !in previousIds }
+                        if (unseenSingles.isNotEmpty()) {
+                            val unseenIdsSet = unseenSingles.map { u -> u.id }.toSet()
+                            val remainder = assembled.filter { it.isMix || it.isLive || it.id !in unseenIdsSet }
+                            assembled = HomeRecommendationEngine.sanitizeHomeVideos(
+                                videos = unseenSingles + remainder,
+                                category = "Semua",
+                                maxMixCards = 1,
+                                maxLiveCards = 2,
+                                excludedChannelKeys = excludedKeys,
+                                maxAgeDays = HOME_MAX_AGE_DAYS,
+                            )
+                        }
+                    }
+
+                    if (assembled.isNotEmpty()) {
+                        val shownBatch = assembled.filter { !it.isMix }.take(18).map { it.id }
+                        FeedCacheManager.recordShownHomeIds(context, shownBatch)
+
+                        allVideos.clear()
+                        allVideos.addAll(assembled)
+                        categoryCache["Semua"] = allVideos.toList()
+                        FeedCacheManager.saveHomeFeed(context, "Semua", allVideos.toList())
+                        _uiState.value = HomeUiState.Success(allVideos.toList())
+                        return
+                    }
+                }
+
+                if (allVideos.isEmpty() && !silent) {
+                    _uiState.value = HomeUiState.Error("Gagal memuat video rekomendasi dari YouTube")
+                }
                 return
-            } else {
-                // Fallback jika koneksi gagal: tampilkan cache beranda lokal akun jika ada
-                val cached = syncRepository.homeFeed.value
-                if (cached.isNotEmpty()) {
+            }
+
+            if (category == "Live/Siaran Langsung") {
+                val profile = loadUserActivityProfile()
+                val page = ++refreshRotationIndex
+                val liveQueries = getLiveSearchQueries(page = page, profile = profile)
+                val liveResult = withContext(Dispatchers.IO) {
+                    syncRepository.fetchLiveStreams(liveQueries, account.cookies)
+                }
+                liveResult.fold(
+                    onSuccess = { liveStreams ->
+                        val fallbackLive = if (liveStreams.isNotEmpty()) {
+                            liveStreams
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                repository.search("live streaming indonesia").getOrNull()
+                                    .orEmpty()
+                                    .filter { it.isLive && !it.isMix }
+                            }
+                        }
+                        val assembledLive = HomeRecommendationEngine.assembleLiveStreamsFeed(
+                            candidates = fallbackLive,
+                            profile = profile,
+                            excludedChannelKeys = excludedKeys,
+                            previouslyShownIds = seenHomeIds,
+                        )
+                        if (assembledLive.isNotEmpty()) {
+                            allVideos.clear()
+                            allVideos.addAll(assembledLive)
+                            categoryCache[category] = allVideos.toList()
+                            FeedCacheManager.saveHomeFeed(context, category, allVideos.toList())
+                            _uiState.value = HomeUiState.Success(allVideos.toList())
+                        } else if (allVideos.isEmpty() && !silent) {
+                            _uiState.value = HomeUiState.Success(emptyList())
+                        }
+                    },
+                    onFailure = { error ->
+                        if (!isRefresh && allVideos.isEmpty()) {
+                            _uiState.value = HomeUiState.Error(error.message ?: "Gagal memuat siaran langsung dari YouTube")
+                        }
+                    }
+                )
+                return
+            }
+
+            // Kategori spesifik selain "Semua": selalu rotasi topik + prioritaskan video terbaru non-subscribe & belum tampil
+            refreshRotationIndex++
+            val primaryTopic = getNextFeedTopic(category, refreshRotationIndex)
+            val secondaryTopic = getNextFeedTopic(category, refreshRotationIndex + 1)
+
+            val combinedVideos = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val newestRes = async {
+                        syncRepository.fetchNewestSearchVideos(primaryTopic).getOrNull()?.videos.orEmpty()
+                            .filter { it.durationSeconds >= 65L || it.isLive }
+                    }
+                    val topicalRes = async {
+                        repository.search(secondaryTopic, forceRefresh = isRefresh).getOrNull().orEmpty()
+                    }
+                    (newestRes.await() + topicalRes.await()).distinctBy { it.id }
+                }
+            }
+
+            if (combinedVideos.isNotEmpty()) {
+                val processed = HomeRecommendationEngine.sanitizeHomeVideos(
+                    videos = combinedVideos,
+                    category = category,
+                    maxMixCards = 0,
+                    excludedChannelKeys = excludedKeys,
+                    maxAgeDays = HOME_MAX_AGE_DAYS,
+                    previouslyShownIds = seenHomeIds,
+                ).sortedWith(
+                    compareBy<VideoItem> { if (it.id in seenHomeIds) 1 else 0 }
+                        .thenBy { id.katube.ui.search.SearchResultRanker.estimateUploadAgeSeconds(it.uploadDateText, it.isLive) }
+                        .thenByDescending { it.viewCount }
+                )
+                if (processed.isNotEmpty()) {
+                    FeedCacheManager.recordShownHomeIds(context, processed.take(15).map { it.id })
                     allVideos.clear()
-                    allVideos.addAll(if (isRefresh) cached.shuffled() else cached)
+                    allVideos.addAll(processed)
+                    categoryCache[category] = allVideos.toList()
+                    FeedCacheManager.saveHomeFeed(context, category, allVideos.toList())
                     _uiState.value = HomeUiState.Success(allVideos.toList())
                     return
                 }
             }
-        }
 
-        // Default Stateless NewPipe / Kategori / Mode Refresh
-        val result = if (category == "Semua") {
-            if (isRefresh) {
-                refreshRotationIndex++
-                val refreshTopics = listOf(
-                    "Trending Musik & Video Terkini Indonesia",
-                    "Viral FYP Indonesia Hari Ini",
-                    "Kabar & Hiburan Populer Indonesia",
-                    "Podcasts Populer & Obrolan Seru",
-                    "Gaming Seru Indonesia Terpopuler",
-                    "Video Lucu & Komedi Viral",
-                    "Berita Hangat Terkini Indonesia",
-                    "Fakta Menarik & Sains Populer",
-                    "Review Gadget & Teknologi Terbaru",
-                    "Kuliner Viral & Wisata Indonesia",
-                    "Lagu Hits Pop & Akustik Terbaru",
-                    "Film Pendek & Web Series Indonesia",
-                )
-                val topic = refreshTopics[refreshRotationIndex % refreshTopics.size]
-                repository.search(topic)
-            } else {
-                val trendingRes = repository.getTrending()
-                if (trendingRes.isFailure || trendingRes.getOrNull().isNullOrEmpty()) {
-                    repository.search("lagu pop indonesia terbaru viral")
-                } else {
-                    trendingRes
-                }
+            if (!isRefresh && allVideos.isEmpty()) {
+                _uiState.value = HomeUiState.Error("Gagal memuat video terbaru kategori $category")
             }
-        } else {
-            if (isRefresh) {
-                refreshRotationIndex++
-                val topic = getNextFeedTopic(category, refreshRotationIndex)
-                repository.search(topic)
-            } else {
-                repository.search(category)
-            }
+        } finally {
+            homeLoadMutex.unlock()
         }
-
-        result.fold(
-            onSuccess = { videos ->
-                val distinct = videos.distinctBy { it.id }.filter { it.id.isNotEmpty() }
-                if (distinct.isNotEmpty()) {
-                    allVideos.clear()
-                    allVideos.addAll(distinct)
-                    categoryCache[category] = allVideos.toList()
-                    _uiState.value = HomeUiState.Success(allVideos.toList())
-                }
-            },
-            onFailure = { error ->
-                if (!isRefresh || allVideos.isEmpty()) {
-                    _uiState.value = HomeUiState.Error(
-                        error.message ?: "Gagal memuat video dari YouTube"
-                    )
-                }
-            }
-        )
     }
 
     /**
-     * Memuat video secara kontinu tanpa batas (Infinite Scroll) saat pengguna menggulir ke bawah.
+     * Memuat video lanjutan secara kontinu (Infinite Scroll) sesuai profil aktivitas & genre pengguna,
+     * bebas full album dan bebas Mix tambahan.
      */
     fun loadMore() {
         if (isCurrentlyLoadingMore || _uiState.value !is HomeUiState.Success) return
@@ -250,117 +550,251 @@ class HomeViewModel @Inject constructor(
         _isLoadingMore.value = true
 
         viewModelScope.launch {
-            val account = authRepository.account.first()
-            var loadedNew = false
-            if (account.isLoggedIn && account.cookies.isNotBlank() && _selectedCategory.value == "Semua" && homeContinuationToken != null) {
-                val continuationResult = syncRepository.fetchHomeFeed(account.cookies, homeContinuationToken)
-                continuationResult.onSuccess { pair ->
-                    homeContinuationToken = pair.second
-                    val newVideos = pair.first.filter { newVid ->
-                        newVid.id.isNotEmpty() && allVideos.none { it.id == newVid.id }
+            try {
+                val account = authRepository.account.first()
+                val excludedKeys = loadExcludedChannelKeys()
+                val seenHomeIds = FeedCacheManager.loadShownHomeIds(context)
+                val existingIds = allVideos.map { it.id }.toHashSet()
+                if (_selectedCategory.value == "Live/Siaran Langsung") {
+                    currentPageIndex++
+                    val liveQueries = getLiveSearchQueries(page = currentPageIndex, profile = null)
+                    val moreLive = withContext(Dispatchers.IO) {
+                        syncRepository.fetchLiveStreams(liveQueries, account.cookies).getOrNull().orEmpty()
+                    }.filter { it.isLive && !it.isMix && !it.isShortVideo() && it.id !in existingIds }
+                    val assembled = HomeRecommendationEngine.assembleLiveStreamsFeed(
+                        candidates = moreLive,
+                        profile = null,
+                        excludedChannelKeys = excludedKeys,
+                        previouslyShownIds = seenHomeIds,
+                    )
+                    if (assembled.isNotEmpty()) {
+                        allVideos.addAll(assembled)
+                        val updated = allVideos.toList()
+                        categoryCache["Live/Siaran Langsung"] = updated
+                        _uiState.value = HomeUiState.Success(updated)
                     }
-                    if (newVideos.isNotEmpty()) {
-                        allVideos.addAll(newVideos)
-                        _uiState.value = HomeUiState.Success(allVideos.toList())
-                        loadedNew = true
-                    }
+                    return@launch
                 }
-                continuationResult.onFailure {
-                    homeContinuationToken = null
-                }
-            }
 
-            if (!loadedNew) {
+                val profile = if (_selectedCategory.value == "Semua") loadUserActivityProfile() else null
+                val candidates = mutableListOf<TaggedHomeCandidate>()
+
+                if (account.isLoggedIn && account.cookies.isNotBlank() && _selectedCategory.value == "Semua" && homeContinuationToken != null) {
+                    val continuationResult = withContext(Dispatchers.IO) {
+                        syncRepository.fetchHomeFeed(account.cookies, homeContinuationToken)
+                    }
+                    continuationResult.onSuccess { pair ->
+                        homeContinuationToken = pair.second
+                        candidates.addAll(
+                            pair.first
+                                .filter { it.id.isNotBlank() && !it.isShortVideo() && it.id !in existingIds }
+                                .map { TaggedHomeCandidate(it, HomeCandidateSource.HOME_PERSONAL) }
+                        )
+                    }
+                    continuationResult.onFailure {
+                        homeContinuationToken = null
+                    }
+                }
+
+                // Perluas halaman scroll Beranda dengan topik berotasi + sort Upload Date (`CAISAhAB`) agar selalu baru & bervariasi
                 currentPageIndex++
-                val topic = getNextFeedTopic(_selectedCategory.value, currentPageIndex)
-                val result = repository.search(topic)
-
-                result.onSuccess { newVideos ->
-                    val filtered = newVideos.filter { newVid ->
-                        newVid.id.isNotEmpty() && allVideos.none { it.id == newVid.id }
+                refreshRotationIndex++
+                val extra = withContext(Dispatchers.IO) {
+                    val out = mutableListOf<TaggedHomeCandidate>()
+                    if (_selectedCategory.value == "Semua") {
+                        val effectiveProf = profile ?: UserInterestProfile(
+                            watchedIds = emptySet(),
+                            veryRecentWatchedIds = emptySet(),
+                            recentSeedIds = emptyList(),
+                            channelWeights = emptyMap(),
+                            genreScores = emptyMap(),
+                            topKeywords = emptyList(),
+                            freshSearchQueries = emptyList(),
+                        )
+                        val rotatedQueries = buildRotatingDiscoveryQueries(effectiveProf, refreshRotationIndex + currentPageIndex)
+                        rotatedQueries.take(2).forEach { q ->
+                            syncRepository.fetchNewestSearchVideos(q).getOrNull()?.videos.orEmpty()
+                                .filter { !it.isMix && !it.isShortVideo() && it.durationSeconds >= 65L && it.id !in existingIds }
+                                .forEach { out.add(TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH)) }
+                        }
+                        rotatedQueries.drop(2).take(1).forEach { q ->
+                            repository.search(q).getOrNull().orEmpty()
+                                .filter { !it.isMix && !it.isShortVideo() && it.id !in existingIds }
+                                .forEach { out.add(TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH)) }
+                        }
+                        val liveMoreQuery = getLiveSearchQueries(currentPageIndex, profile).take(1)
+                        syncRepository.fetchLiveStreams(liveMoreQuery, account.cookies).getOrNull()
+                            .orEmpty()
+                            .filter { !it.isShortVideo() && it.id !in existingIds }
+                            .forEach { out.add(TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH)) }
+                    } else {
+                        val topic = getNextFeedTopic(_selectedCategory.value, refreshRotationIndex + currentPageIndex)
+                        syncRepository.fetchNewestSearchVideos(topic).getOrNull()?.videos.orEmpty()
+                            .filter { !it.isMix && !it.isShortVideo() && it.durationSeconds >= 65L && it.id !in existingIds }
+                            .forEach { out.add(TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH)) }
+                        repository.search(topic).getOrNull()
+                            .orEmpty()
+                            .filter { !it.isMix && !it.isShortVideo() && it.id !in existingIds }
+                            .forEach { out.add(TaggedHomeCandidate(it, HomeCandidateSource.GENRE_FRESH_SEARCH)) }
                     }
-                    if (filtered.isNotEmpty()) {
-                        allVideos.addAll(filtered)
-                        _uiState.value = HomeUiState.Success(allVideos.toList())
+                    out
+                }
+                candidates.addAll(extra)
+
+                if (candidates.isNotEmpty()) {
+                    val effectiveProfile = profile ?: UserInterestProfile(
+                        watchedIds = emptySet(),
+                        veryRecentWatchedIds = emptySet(),
+                        recentSeedIds = emptyList(),
+                        channelWeights = emptyMap(),
+                        genreScores = emptyMap(),
+                        topKeywords = emptyList(),
+                        freshSearchQueries = emptyList(),
+                    )
+                    val isHomeAll = _selectedCategory.value == "Semua"
+                    val appended = HomeRecommendationEngine.assemblePersonalizedFeed(
+                        candidates = candidates.filter { it.video.id !in existingIds },
+                        profile = effectiveProfile,
+                        category = _selectedCategory.value,
+                        maxMixCards = if (isHomeAll) 1 else 0,
+                        maxLiveCards = if (isHomeAll) 1 else 0,
+                        excludedChannelKeys = excludedKeys,
+                        maxAgeDays = HOME_MAX_AGE_DAYS,
+                        previouslyShownIds = seenHomeIds + existingIds,
+                    )
+                    if (appended.isNotEmpty()) {
+                        FeedCacheManager.recordShownHomeIds(context, appended.filter { !it.isMix }.take(15).map { it.id })
+                        allVideos.addAll(appended)
+                        val updated = allVideos.toList()
+                        categoryCache[_selectedCategory.value] = updated
+                        _uiState.value = HomeUiState.Success(updated)
                     }
                 }
+            } finally {
+                _isLoadingMore.value = false
+                isCurrentlyLoadingMore = false
             }
-
-            _isLoadingMore.value = false
-            isCurrentlyLoadingMore = false
         }
+    }
+
+    private fun buildRotatingDiscoveryQueries(profile: UserInterestProfile, rotation: Int): List<String> {
+        val mergedPool = (profile.freshSearchQueries + FRESH_DISCOVERY_TOPICS).distinct()
+        val size = mergedPool.size.coerceAtLeast(1)
+        val picked = mutableListOf<String>()
+        // Pilih 4 query berbeda-beda jarak langkah agar tiap refresh tidak mengulang topik yang sama
+        val offsets = listOf(0, 3, 7, 11)
+        for (offset in offsets) {
+            val idx = Math.floorMod(rotation + offset, size)
+            val candidate = mergedPool[idx]
+            if (candidate !in picked) {
+                picked.add(candidate)
+            }
+        }
+        return picked
+    }
+
+    private fun getLiveSearchQueries(page: Int, profile: UserInterestProfile?): List<String> {
+        val pools = listOf(
+            listOf("live indonesia", "berita live streaming indonesia", "live musik gaming indonesia"),
+            listOf("live musik radio 24 jam", "live streaming berita terkini", "live mobile legends indonesia"),
+            listOf("live gaming indonesia", "live kajian ceramah terbaru", "lofi live radio 24 jam"),
+            listOf("live olahraga sepak bola", "live podcast obrolan indonesia", "live alam santai 24 jam"),
+        )
+        val base = pools[page.coerceAtLeast(0) % pools.size].toMutableList()
+        if (profile != null && profile.hasActivity && page == 0) {
+            val topGenreId = profile.genreScores.maxByOrNull { it.value }?.key
+            val interestLiveQuery = when (topGenreId) {
+                "GAMING" -> "live gaming indonesia"
+                "BERITA_OLAHRAGA" -> "berita live streaming indonesia"
+                "DANGDUT_KOPLO" -> "live dangdut koplo musik indonesia"
+                "REMIX_DJ" -> "live dj remix musik radio"
+                "MUSIK_POP_INDO", "MUSIK_JAWA" -> "live musik pop indonesia"
+                else -> profile.topKeywords.firstOrNull()?.let { "live $it" }
+            }
+            if (!interestLiveQuery.isNullOrBlank() && interestLiveQuery !in base) {
+                base.add(0, interestLiveQuery)
+            }
+        }
+        return base.distinct().take(3)
     }
 
     private fun getNextFeedTopic(category: String, page: Int): String {
         val topics = when (category) {
             "Semua" -> listOf(
-                "Viral Indonesia",
-                "Musik Populer",
-                "Podcasts Terpopuler",
-                "Gaming Indonesia",
-                "Video Populer Hari Ini",
+                "Musik Single Pop Terbaru Indonesia",
+                "Video Populer Hari Ini Indonesia",
+                "Podcasts Terpopuler Terbaru",
+                "Gaming Indonesia Terbaru",
                 "Berita Hangat Terkini",
-                "Shorts Terpopuler",
-                "Hiburan & Komedi Indonesia",
-                "Fakta Unik Dunia",
+                "Hiburan & Komedi Indonesia Terbaru",
                 "Teknologi Indonesia Terkini",
-                "Film Pendek Indonesia",
-                "Vlog Wisata & Kuliner Indonesia",
+                "Vlog Wisata & Kuliner Indonesia Terbaru",
             )
             "Musik" -> listOf(
-                "Musik Indonesia Terpopuler",
-                "Lagu Pop Viral",
-                "Lagu Akustik Santai",
-                "Musik Remix Viral",
-                "Top Hits Indonesia",
-                "Lagu Galau Indonesia",
-                "Dangdut Koplo Terbaru",
+                "lagu single pop indonesia terbaru official",
+                "musik akustik single terbaru indonesia",
+                "single dangdut koplo terbaru official",
+                "lagu barat single baru rilis official video",
+                "lagu remix single terbaru",
             )
             "Gaming" -> listOf(
-                "Gaming Indonesia",
-                "Mobile Legends Indonesia",
-                "Minecraft Indonesia",
-                "Free Fire Indonesia",
-                "Roblox Indonesia",
-                "Game Horor Indonesia",
-                "Mabar Game Populer",
+                "Gaming Indonesia Terbaru",
+                "Mobile Legends Indonesia Terbaru",
+                "Minecraft Indonesia Terbaru",
+                "Free Fire Indonesia Terbaru",
+                "Roblox Indonesia Terbaru",
             )
             "Berita" -> listOf(
-                "Berita Hari Ini",
-                "Breaking News Indonesia",
-                "Kabar Dunia Terkini",
-                "Liputan Khusus Berita",
-                "Kabar Politik & Hukum",
-                "Berita Ekonomi Terkini",
+                "Berita Hari Ini Indonesia",
+                "Breaking News Indonesia Terkini",
+                "Kabar Olahraga Timnas Terbaru",
+                "Berita Teknologi & Ekonomi Terkini",
             )
             "Podcasts" -> listOf(
-                "Podcast Indonesia",
-                "Podcast Obrolan Santai",
-                "Podcast Horor Indonesia",
-                "Podcast Bisnis & Edukasi",
-                "Podcast Wawancara Tokoh",
+                "Podcast Indonesia Terbaru",
+                "Podcast Obrolan Santai Terbaru",
+                "Podcast Horor Indonesia Terbaru",
+                "Podcast Edukasi Bisnis Terbaru",
             )
             "Edukasi" -> listOf(
-                "Edukasi Sains Indonesia",
-                "Fakta Unik Sejarah",
-                "Belajar Bahasa Inggris",
-                "Tutorial Komputer & Coding",
-                "Dokumenter Pengetahuan",
+                "Edukasi Sains Indonesia Terbaru",
+                "Tutorial Komputer & Coding Terbaru",
+                "Fakta Unik Sejarah Terbaru",
+                "Dokumenter Pengetahuan Terbaru",
             )
             "Teknologi" -> listOf(
-                "Review Gadget Indonesia",
-                "Smartphone Terbaru",
+                "Review Gadget Indonesia Terbaru",
+                "Smartphone Terbaru Indonesia",
                 "Teknologi AI Terbaru",
-                "Tips & Trik Android",
-                "Laptop & Komputer Gaming",
+                "Tutorial Oprek Android & Elektronik",
             )
             else -> listOf(
-                "$category Populer",
-                "$category Terbaru",
-                "$category Viral Indonesia",
-                "$category Rekomendasi",
+                "$category Terbaru Indonesia",
+                "$category Populer Hari Ini",
+                "$category Viral Terbaru",
             )
         }
-        return topics[(page - 1) % topics.size]
+        return topics[Math.floorMod(page, topics.size)]
+    }
+}
+
+internal object HomeRefreshPolicy {
+    const val COLD_START_CACHE_TTL_MS = 4 * 60 * 60 * 1000L
+
+    /**
+     * Kebijakan auto-refresh Beranda:
+     * Setelah kategori tampil pada sesi aktif dan sudah punya konten cache, Beranda tidak boleh
+     * refresh sendiri sebelum pengguna menarik/memicu refresh secara eksplisit (kecuali ganti akun).
+     */
+    fun shouldAutoRefreshOnLoad(
+        isExplicitRefresh: Boolean,
+        wasLoadedInSession: Boolean,
+        hasCachedContent: Boolean,
+        cacheAgeMs: Long,
+    ): Boolean {
+        if (isExplicitRefresh) return true
+        if (!hasCachedContent) return true
+        if (wasLoadedInSession) return false
+        return cacheAgeMs > COLD_START_CACHE_TTL_MS
     }
 }

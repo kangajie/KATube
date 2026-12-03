@@ -1,3 +1,4 @@
+
 package id.katube.data.sync
 
 import id.katube.core.network.OkHttpDownloader
@@ -11,10 +12,15 @@ import id.katube.data.model.KATubeNotification
 import id.katube.data.model.PlaylistItem
 import id.katube.data.model.VideoItem
 import id.katube.data.model.CommentItem
+import id.katube.data.model.CommentSortMode
+import id.katube.data.model.SearchVideoPage
 import id.katube.core.util.CommentUtils
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,6 +95,8 @@ class YouTubeSyncRepository @Inject constructor(
     private var activePlaybackUrl: String? = null
     @Volatile
     private var activeWatchtimeUrl: String? = null
+    @Volatile
+    private var latestPendingRemoteWatchId: String = ""
 
     // Cache status like/dislike & langganan channel dengan persistensi SharedPreferences agar tidak hilang saat keluar/masuk video maupun restart aplikasi
     private val likesPrefs by lazy {
@@ -107,6 +115,109 @@ class YouTubeSyncRepository @Inject constructor(
     private val userDislikedVideoIds = mutableSetOf<String>()
     private val localUserCommentsMap = mutableMapOf<String, MutableList<CommentItem>>()
 
+    // Cache in-memory metadata dan komentar per video agar perpindahan mini player <-> layar penuh instan 0ms
+    private val watchNextCache = java.util.concurrent.ConcurrentHashMap<String, WatchNextData>()
+    private val commentsCache = java.util.concurrent.ConcurrentHashMap<String, List<CommentItem>>()
+    private val commentSortTokensCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String?, String?>>()
+    private val commentNextPageTokensCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val lastCommentFetchTimeMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val createCommentParamsCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val commentActionTokensCache = java.util.concurrent.ConcurrentHashMap<String, CommentActionTokens>()
+
+    private fun commentCacheKey(videoId: String, sortMode: CommentSortMode): String =
+        "${videoId}_${sortMode.name}"
+
+    fun hasMoreComments(videoId: String, sortMode: CommentSortMode = CommentSortMode.TOP): Boolean =
+        !commentNextPageTokensCache[commentCacheKey(videoId, sortMode)].isNullOrBlank()
+
+    fun shouldAutoRefreshComments(
+        videoId: String,
+        sortMode: CommentSortMode = CommentSortMode.TOP,
+        minIntervalMs: Long = 4_000L,
+    ): Boolean {
+        val last = lastCommentFetchTimeMs[commentCacheKey(videoId, sortMode)] ?: 0L
+        return (System.currentTimeMillis() - last) >= minIntervalMs
+    }
+
+    private fun findCachedCommentById(videoId: String, commentId: String): CommentItem? {
+        return CommentSortMode.values().firstNotNullOfOrNull { mode ->
+            commentsCache[commentCacheKey(videoId, mode)]?.firstOrNull { it.id == commentId }
+        }
+    }
+
+    private fun transformAllCachedCommentsForVideo(videoId: String, transform: (List<CommentItem>) -> List<CommentItem>) {
+        CommentSortMode.values().forEach { mode ->
+            val key = commentCacheKey(videoId, mode)
+            commentsCache[key]?.let { list ->
+                val updated = transform(list)
+                if (updated.isNotEmpty()) commentsCache[key] = updated else commentsCache.remove(key)
+            }
+        }
+    }
+
+    private data class CommentActionTokens(
+        val editParams: String? = null,
+        val deleteParams: String? = null,
+        val prepareToEditEndpointJson: String? = null,
+        val menuCommandJson: String? = null,
+        val likeAction: String? = null,
+        val unlikeAction: String? = null,
+        val dislikeAction: String? = null,
+        val undislikeAction: String? = null,
+    )
+
+    fun getCachedWatchNext(videoId: String): WatchNextData? = watchNextCache[videoId]
+
+    fun getCachedComments(videoId: String, sortMode: CommentSortMode = CommentSortMode.TOP): List<CommentItem>? =
+        commentsCache[commentCacheKey(videoId, sortMode)]
+
+    fun updateCachedLikeStatus(videoId: String, status: String) {
+        watchNextCache[videoId]?.let { current ->
+            watchNextCache[videoId] = current.copy(likeStatus = status)
+        }
+    }
+
+    fun updateCachedSubscribeStatus(videoId: String, isSubscribed: Boolean) {
+        watchNextCache[videoId]?.let { current ->
+            watchNextCache[videoId] = current.copy(isSubscribed = isSubscribed)
+        }
+    }
+
+    fun cacheComments(videoId: String, comments: List<CommentItem>, sortMode: CommentSortMode = CommentSortMode.TOP) {
+        if (videoId.isBlank()) return
+        val key = commentCacheKey(videoId, sortMode)
+        if (comments.isNotEmpty()) {
+            commentsCache[key] = comments
+        } else {
+            commentsCache.remove(key)
+        }
+    }
+
+    private fun persistLocalCommentsLocked(videoId: String, list: List<CommentItem>) {
+        try {
+            if (list.isEmpty()) {
+                commentsPrefs.edit().remove("comments_$videoId").apply()
+            } else {
+                val jsonArr = JSONArray()
+                for (item in list) {
+                    val obj = JSONObject().apply {
+                        put("id", item.id)
+                        put("authorName", item.authorName)
+                        put("authorAvatarUrl", item.authorAvatarUrl ?: "")
+                        put("text", item.text)
+                        put("uploadDateText", item.uploadDateText ?: "Baru saja")
+                        put("likeCount", item.likeCount)
+                        put("isEdited", item.isEdited)
+                        if (!item.editParams.isNullOrBlank()) put("editParams", item.editParams)
+                        if (!item.deleteParams.isNullOrBlank()) put("deleteParams", item.deleteParams)
+                    }
+                    jsonArr.put(obj)
+                }
+                commentsPrefs.edit().putString("comments_$videoId", jsonArr.toString()).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun loadUserCommentsFromPrefs() {
         try {
             val allEntries = commentsPrefs.all
@@ -116,18 +227,30 @@ class YouTubeSyncRepository @Inject constructor(
                     if (key.startsWith("comments_") && value is String) {
                         val vId = key.removePrefix("comments_")
                         val items = mutableListOf<CommentItem>()
-                        val jsonArr = org.json.JSONArray(value)
+                        val jsonArr = JSONArray(value)
                         for (i in 0 until jsonArr.length()) {
                             val obj = jsonArr.getJSONObject(i)
+                            val cId = obj.optString("id")
+                            val editP = obj.optString("editParams").ifBlank { null }
+                            val delP = obj.optString("deleteParams").ifBlank { null }
+                            if (cId.isNotBlank() && (editP != null || delP != null)) {
+                                commentActionTokensCache[cId] = CommentActionTokens(
+                                    editParams = editP,
+                                    deleteParams = delP,
+                                )
+                            }
                             items.add(
                                 CommentItem(
-                                    id = obj.optString("id"),
+                                    id = cId,
                                     authorName = obj.optString("authorName"),
                                     authorAvatarUrl = obj.optString("authorAvatarUrl").ifBlank { null },
                                     text = obj.optString("text"),
                                     uploadDateText = obj.optString("uploadDateText", "Baru saja"),
                                     likeCount = obj.optInt("likeCount", 0),
-                                    isUserComment = true
+                                    isUserComment = true,
+                                    isEdited = obj.optBoolean("isEdited", false),
+                                    editParams = editP,
+                                    deleteParams = delP,
                                 )
                             )
                         }
@@ -146,21 +269,22 @@ class YouTubeSyncRepository @Inject constructor(
             val list = localUserCommentsMap.getOrPut(videoId) { mutableListOf() }
             list.removeAll { it.id == comment.id }
             list.add(0, comment.copy(isUserComment = true))
-            try {
-                val jsonArr = org.json.JSONArray()
-                for (item in list) {
-                    val obj = org.json.JSONObject().apply {
-                        put("id", item.id)
-                        put("authorName", item.authorName)
-                        put("authorAvatarUrl", item.authorAvatarUrl ?: "")
-                        put("text", item.text)
-                        put("uploadDateText", item.uploadDateText ?: "Baru saja")
-                        put("likeCount", item.likeCount)
-                    }
-                    jsonArr.put(obj)
-                }
-                commentsPrefs.edit().putString("comments_$videoId", jsonArr.toString()).apply()
-            } catch (_: Exception) {}
+            persistLocalCommentsLocked(videoId, list)
+        }
+    }
+
+    fun updateUserCommentLocally(videoId: String, oldId: String, updated: CommentItem) {
+        if (videoId.isBlank() || oldId.isBlank()) return
+        synchronized(localUserCommentsMap) {
+            val list = localUserCommentsMap.getOrPut(videoId) { mutableListOf() }
+            val idx = list.indexOfFirst { it.id == oldId || it.id == updated.id }
+            val normalized = updated.copy(isUserComment = true)
+            if (idx >= 0) {
+                list[idx] = normalized
+            } else {
+                list.add(0, normalized)
+            }
+            persistLocalCommentsLocked(videoId, list)
         }
     }
 
@@ -169,25 +293,7 @@ class YouTubeSyncRepository @Inject constructor(
         synchronized(localUserCommentsMap) {
             val list = localUserCommentsMap[videoId] ?: return
             list.removeAll { it.id == commentId }
-            try {
-                if (list.isEmpty()) {
-                    commentsPrefs.edit().remove("comments_$videoId").apply()
-                } else {
-                    val jsonArr = org.json.JSONArray()
-                    for (item in list) {
-                        val obj = org.json.JSONObject().apply {
-                            put("id", item.id)
-                            put("authorName", item.authorName)
-                            put("authorAvatarUrl", item.authorAvatarUrl ?: "")
-                            put("text", item.text)
-                            put("uploadDateText", item.uploadDateText ?: "Baru saja")
-                            put("likeCount", item.likeCount)
-                        }
-                        jsonArr.put(obj)
-                    }
-                    commentsPrefs.edit().putString("comments_$videoId", jsonArr.toString()).apply()
-                }
-            } catch (_: Exception) {}
+            persistLocalCommentsLocked(videoId, list)
         }
     }
 
@@ -196,6 +302,145 @@ class YouTubeSyncRepository @Inject constructor(
         return synchronized(localUserCommentsMap) {
             localUserCommentsMap[videoId]?.toList().orEmpty()
         }
+    }
+
+    /**
+     * Menggabungkan komentar lokal pengguna dengan komentar server YouTube secara rapi:
+     * mempertahankan penanda kepemilikan & token edit/hapus tanpa duplikasi ID atau duplikasi teks temp user_*.
+     */
+    fun mergeUserAndRemoteComments(videoId: String, remote: List<CommentItem>): List<CommentItem> {
+        val local = getUserCommentsLocally(videoId)
+        if (local.isEmpty()) return remote.distinctBy { it.id }
+
+        val localById = local.associateBy { it.id }
+        val consumedLocalTempIds = mutableSetOf<String>()
+
+        val enrichedRemote = remote.map { rem ->
+            val localMatch = localById[rem.id]
+            val tempMatch = if (localMatch == null && rem.isUserComment) {
+                local.firstOrNull {
+                    it.id.startsWith("user_") &&
+                        it.text.trim() == rem.text.trim() &&
+                        !consumedLocalTempIds.contains(it.id)
+                }
+            } else null
+
+            if (tempMatch != null) {
+                consumedLocalTempIds.add(tempMatch.id)
+                updateUserCommentLocally(
+                    videoId,
+                    tempMatch.id,
+                    rem.copy(
+                        isUserComment = true,
+                        editParams = rem.editParams ?: tempMatch.editParams,
+                        deleteParams = rem.deleteParams ?: tempMatch.deleteParams,
+                    )
+                )
+            }
+
+            if (localMatch != null || tempMatch != null) {
+                rem.copy(
+                    isUserComment = true,
+                    editParams = rem.editParams ?: localMatch?.editParams ?: tempMatch?.editParams,
+                    deleteParams = rem.deleteParams ?: localMatch?.deleteParams ?: tempMatch?.deleteParams,
+                    isEdited = rem.isEdited || (localMatch?.isEdited == true),
+                )
+            } else {
+                rem
+            }
+        }
+
+        val remoteIds = enrichedRemote.map { it.id }.toSet()
+        val pendingLocal = local.filter { it.id !in remoteIds && it.id !in consumedLocalTempIds }
+        return (pendingLocal + enrichedRemote).distinctBy { it.id }
+    }
+
+    private val _likedCommentIds = MutableStateFlow<Set<String>>(emptySet())
+    val likedCommentIds: StateFlow<Set<String>> = _likedCommentIds.asStateFlow()
+
+    private val _dislikedCommentIds = MutableStateFlow<Set<String>>(emptySet())
+    val dislikedCommentIds: StateFlow<Set<String>> = _dislikedCommentIds.asStateFlow()
+
+    private fun loadCommentLikesFromPrefs() {
+        try {
+            val liked = commentsPrefs.getStringSet("liked_comment_ids", emptySet()) ?: emptySet()
+            val disliked = commentsPrefs.getStringSet("disliked_comment_ids", emptySet()) ?: emptySet()
+            _likedCommentIds.value = HashSet(liked)
+            _dislikedCommentIds.value = HashSet(disliked)
+        } catch (_: Exception) {}
+    }
+
+    private fun saveCommentLikesToPrefs() {
+        try {
+            commentsPrefs.edit()
+                .putStringSet("liked_comment_ids", _likedCommentIds.value)
+                .putStringSet("disliked_comment_ids", _dislikedCommentIds.value)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    fun isCommentLiked(commentId: String): Boolean = _likedCommentIds.value.contains(commentId)
+    fun isCommentDisliked(commentId: String): Boolean = _dislikedCommentIds.value.contains(commentId)
+
+    suspend fun toggleCommentLike(commentId: String): Boolean = withContext(ioDispatcher) {
+        val currentlyLiked = _likedCommentIds.value.contains(commentId)
+        val newLiked = HashSet(_likedCommentIds.value)
+        val newDisliked = HashSet(_dislikedCommentIds.value)
+
+        val willBeLiked = !currentlyLiked
+        if (willBeLiked) {
+            newLiked.add(commentId)
+            newDisliked.remove(commentId)
+        } else {
+            newLiked.remove(commentId)
+        }
+
+        _likedCommentIds.value = newLiked
+        _dislikedCommentIds.value = newDisliked
+        saveCommentLikesToPrefs()
+
+        val tokens = commentActionTokensCache[commentId]
+        val actionToken = if (willBeLiked) tokens?.likeAction else tokens?.unlikeAction
+        performCommentVoteAction(commentId, actionToken)
+
+        willBeLiked
+    }
+
+    suspend fun toggleCommentDislike(commentId: String): Boolean = withContext(ioDispatcher) {
+        val currentlyDisliked = _dislikedCommentIds.value.contains(commentId)
+        val newLiked = HashSet(_likedCommentIds.value)
+        val newDisliked = HashSet(_dislikedCommentIds.value)
+
+        val willBeDisliked = !currentlyDisliked
+        if (willBeDisliked) {
+            newDisliked.add(commentId)
+            newLiked.remove(commentId)
+        } else {
+            newDisliked.remove(commentId)
+        }
+
+        _likedCommentIds.value = newLiked
+        _dislikedCommentIds.value = newDisliked
+        saveCommentLikesToPrefs()
+
+        val tokens = commentActionTokensCache[commentId]
+        val actionToken = if (willBeDisliked) tokens?.dislikeAction else tokens?.undislikeAction
+        performCommentVoteAction(commentId, actionToken)
+
+        willBeDisliked
+    }
+
+    private suspend fun performCommentVoteAction(commentId: String, actionToken: String?) {
+        if (actionToken.isNullOrBlank()) return
+        try {
+            val account = authRepository.account.first()
+            if (account.isLoggedIn && account.cookies.isNotBlank()) {
+                val payload = createInnertubeContext().apply {
+                    put("actions", JSONArray().put(actionToken))
+                }
+                postInnertube("comment/perform_comment_action", payload, account.cookies)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun loadLikesFromPrefs() {
@@ -282,15 +527,37 @@ class YouTubeSyncRepository @Inject constructor(
     // Pengunci konkurensi agar sinkronisasi tidak pernah berjalan ganda/bertabrakan
     private val syncMutex = Mutex()
 
+    private val repoExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("YouTubeSyncRepo", "Swallowed background coroutine exception", throwable)
+    }
+    private val bgScope = CoroutineScope(ioDispatcher + SupervisorJob() + repoExceptionHandler)
+
     init {
         loadLikesFromPrefs()
         loadSubsFromPrefs()
         loadUserCommentsFromPrefs()
+        loadCommentLikesFromPrefs()
 
-        val scope = CoroutineScope(ioDispatcher)
+        // Pulihkan cache persisten (Langganan, Feed, Playlists, Home) agar saat aplikasi dibuka semua data langsung tampil instan 0 ms
+        val cachedSubs = id.katube.data.cache.FeedCacheManager.loadSubscribedChannels(context)
+        if (!cachedSubs.isNullOrEmpty()) {
+            _subscribedChannels.value = cachedSubs
+        }
+        val cachedSubFeed = id.katube.data.cache.FeedCacheManager.loadSubscriptionFeed(context)
+        if (!cachedSubFeed.isNullOrEmpty()) {
+            _subscriptionFeed.value = cachedSubFeed
+        }
+        val cachedPlaylists = id.katube.data.cache.FeedCacheManager.loadUserPlaylists(context)
+        if (!cachedPlaylists.isNullOrEmpty()) {
+            _userPlaylists.value = cachedPlaylists
+        }
+        val cachedHome = id.katube.data.cache.FeedCacheManager.loadHomeFeed(context, "Semua")
+        if (!cachedHome.isNullOrEmpty()) {
+            _homeFeed.value = cachedHome
+        }
 
         // 1. Pantau akun Google (hanya bereaksi jika status login atau cookies benar-benar berubah)
-        scope.launch {
+        bgScope.launch {
             authRepository.account
                 .distinctUntilChangedBy { Pair(it.isLoggedIn, it.cookies) }
                 .collect { account ->
@@ -303,25 +570,29 @@ class YouTubeSyncRepository @Inject constructor(
                         _subscriptionFeed.value = emptyList()
                         _watchHistory.value = emptyList()
                         _userPlaylists.value = emptyList()
-                        remoteHistoryCache.clear()
+                        synchronized(remoteHistoryCache) { remoteHistoryCache.clear() }
                         localWatchTimestamps.clear()
                         // Pulihkan data suka dan langganan lokal dari preferensi agar tidak pernah hilang
                         loadLikesFromPrefs()
                         loadSubsFromPrefs()
+                        loadCommentLikesFromPrefs()
                         _syncStatus.value = "Belum masuk akun"
                     }
                 }
         }
 
         // 2. Pantau database lokal Room riwayat tontonan
-        scope.launch {
+        bgScope.launch {
             historyDao.getAllFlow().collect { entities ->
-                entities.forEach { entity ->
-                    localWatchTimestamps.putIfAbsent(entity.videoId, entity.lastWatchedAt)
-                }
                 val localVideos = entities.map { it.toVideoItem() }
-                val merged = (localVideos + remoteHistoryCache).distinctBy { it.id }
-                _watchHistory.value = merged
+                val currentRemote = synchronized(remoteHistoryCache) { remoteHistoryCache.toList() }
+                if (currentRemote.isNotEmpty()) {
+                    val remoteIds = currentRemote.map { it.id }.toSet()
+                    val unsyncedLocals = localVideos.filter { it.id !in remoteIds }
+                    _watchHistory.value = (currentRemote + unsyncedLocals).distinctBy { it.id }
+                } else {
+                    _watchHistory.value = localVideos
+                }
             }
         }
     }
@@ -354,17 +625,12 @@ class YouTubeSyncRepository @Inject constructor(
                 val likedDeferred = async { fetchPlaylistDetails("LL") }
 
                 profileDeferred.await()
-                val homeRes = homeDeferred.await()
-                val subRes = subDeferred.await()
+                homeDeferred.await()
+                subDeferred.await()
                 subFeedDeferred.await()
-                val histRes = histDeferred.await()
-                val plRes = plDeferred.await()
+                histDeferred.await()
+                plDeferred.await()
                 likedDeferred.await()
-
-                val subsCount = subRes.getOrNull()?.size ?: 0
-                val histCount = histRes.getOrNull()?.size ?: _watchHistory.value.size
-                val plCount = plRes.getOrNull()?.size ?: 0
-                val homeCount = homeRes.getOrNull()?.first?.size ?: 0
 
                 _syncStatus.value = "Tersinkronisasi"
             }
@@ -399,11 +665,89 @@ class YouTubeSyncRepository @Inject constructor(
             // Cari continuation token berikutnya secara komprehensif
             val nextContinuation = extractNextContinuationToken(responseJson)
 
-            val distinctItems = items.distinctBy { it.id }
+            val distinctItems = items.filter { !it.isShortVideo() }.distinctBy { it.id }
             if (continuationToken == null && distinctItems.isNotEmpty()) {
                 _homeFeed.value = distinctItems
             }
             Result.success(Pair(distinctItems, nextContinuation))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Mengambil daftar siaran langsung yang benar-benar sedang LIVE dari YouTube
+     * menggunakan filter Live Innertube resmi (params = EgJAAQ%3D%3D).
+     */
+    suspend fun fetchLiveStreams(
+        queries: List<String>,
+        cookies: String = "",
+    ): Result<List<VideoItem>> = withContext(ioDispatcher) {
+        try {
+            val cleanQueries = queries.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            if (cleanQueries.isEmpty()) return@withContext Result.success(emptyList())
+
+            val collected = coroutineScope {
+                cleanQueries.map { query ->
+                    async(ioDispatcher) {
+                        try {
+                            val payload = createInnertubeContext().apply {
+                                put("query", query)
+                                put("params", "EgJAAQ%3D%3D")
+                            }
+                            val responseJson = postInnertube("search", payload, cookies)
+                            val parsed = mutableListOf<VideoItem>()
+                            extractFeedItems(responseJson, parsed)
+                            parsed.filter { it.id.isNotBlank() && it.isLive && !it.isMix }
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+
+            Result.success(collected.distinctBy { it.id })
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Mengambil hasil pencarian video YouTube yang diurutkan menurut waktu upload terbaru
+     * menggunakan parameter InnerTube resmi (`CAISAhAB` = Sort by Upload Date).
+     */
+    suspend fun fetchNewestSearchVideos(
+        query: String,
+        continuationToken: String? = null,
+    ): Result<SearchVideoPage> = withContext(ioDispatcher) {
+        try {
+            val trimmedQuery = query.trim()
+            if (trimmedQuery.isEmpty() && continuationToken.isNullOrBlank()) {
+                return@withContext Result.success(SearchVideoPage())
+            }
+            val account = authRepository.account.first()
+            val cookies = if (account.isLoggedIn) account.cookies else ""
+            val payload = createInnertubeContext().apply {
+                if (!continuationToken.isNullOrBlank()) {
+                    put("continuation", continuationToken)
+                } else {
+                    put("query", trimmedQuery)
+                    put("params", "CAISAhAB")
+                }
+            }
+            val responseJson = postInnertube("search", payload, cookies)
+            val parsed = mutableListOf<VideoItem>()
+            extractFeedItems(responseJson, parsed)
+            val nextToken = extractSearchContinuationToken(responseJson)
+            val cleanVideos = parsed
+                .filter { it.id.isNotBlank() && !it.isMix }
+                .distinctBy { it.id }
+            Result.success(
+                SearchVideoPage(
+                    videos = cleanVideos,
+                    nextContinuationToken = nextToken,
+                )
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -610,6 +954,7 @@ class YouTubeSyncRepository @Inject constructor(
 
             val distinctChannels = channels.distinctBy { it.id }
             _subscribedChannels.value = distinctChannels
+            id.katube.data.cache.FeedCacheManager.saveSubscriptions(context, distinctChannels, _subscriptionFeed.value)
             Result.success(distinctChannels)
         } catch (e: Exception) {
             Result.failure(e)
@@ -631,6 +976,7 @@ class YouTubeSyncRepository @Inject constructor(
 
             val videos = items.distinctBy { it.id }
             _subscriptionFeed.value = videos
+            id.katube.data.cache.FeedCacheManager.saveSubscriptions(context, _subscribedChannels.value, videos)
             Result.success(videos)
         } catch (e: Exception) {
             Result.failure(e)
@@ -661,15 +1007,7 @@ class YouTubeSyncRepository @Inject constructor(
 
             val now = System.currentTimeMillis()
 
-            // 1. Dapatkan video lokal yang baru saja diputar / ditonton di perangkat ini.
-            // Video-video ini HARUS berada di urutan paling depan / atas!
-            val recentLocalEntities = localEntities.filter { entity ->
-                localWatchTimestamps.containsKey(entity.videoId)
-            }.sortedByDescending { entity ->
-                localWatchTimestamps[entity.videoId] ?: entity.lastWatchedAt
-            }
-
-            // 2. Perkaya metadata remote YouTube dengan progres tonton lokal jika ada
+            // 1. Perkaya metadata remote YouTube dengan progres tonton lokal jika ada
             val enrichedRemote = remoteDistinct.map { remote ->
                 val local = localMap[remote.id]
                 val effectivePercent = when {
@@ -689,28 +1027,24 @@ class YouTubeSyncRepository @Inject constructor(
                 )
             }
 
-            // 3. Bangun daftar gabungan yang menempatkan video yang baru diputar di posisi paling atas / depan:
+            // 3. Bangun daftar gabungan dengan urutan resmi YouTube (remote) sebagai PRIORITAS UTAMA (Single Source of Truth):
+            // Video index 0 dari remote adalah video yang paling baru ditonton di akun YouTube (YouTube resmi, Web, TV, KaTube).
             val mergedList = mutableListOf<VideoItem>()
+            val addedIds = mutableSetOf<String>()
 
-            // A. Masukkan SEMUA video lokal yang baru diputar terlebih dahulu (posisi paling depan / atas!)
-            for (local in recentLocalEntities) {
-                mergedList.add(local.toVideoItem())
-            }
-
-            // B. Tambahkan video dari remote YouTube (lewati jika sudah ada di recentLocalEntities agar tidak mundur posisinya)
-            val addedIds = mergedList.map { it.id }.toMutableSet()
+            // A. Masukkan seluruh riwayat resmi akun YouTube terlebih dahulu (video yang baru saja ditonton di YouTube resmi selalu berada di posisi teratas!)
             for (remote in enrichedRemote) {
-                if (!addedIds.contains(remote.id)) {
+                if (addedIds.add(remote.id)) {
                     mergedList.add(remote)
-                    addedIds.add(remote.id)
                 }
             }
 
-            // C. Tambahkan sisa video lokal lama jika ada yang belum masuk
-            for (local in localEntities) {
-                if (!addedIds.contains(local.videoId)) {
+            // B. Masukkan sisa riwayat lokal Room yang belum ada di remote
+            val remoteIdSet = enrichedRemote.map { it.id }.toSet()
+            val unsyncedLocals = localEntities.filter { it.videoId !in remoteIdSet }
+            for (local in unsyncedLocals) {
+                if (addedIds.add(local.videoId)) {
                     mergedList.add(local.toVideoItem())
-                    addedIds.add(local.videoId)
                 }
             }
 
@@ -820,18 +1154,31 @@ class YouTubeSyncRepository @Inject constructor(
 
                                 var videoId: String? = null
                                 val nav = r.optJSONObject("navigationEndpoint")
+                                val webPageType = nav?.optJSONObject("commandMetadata")
+                                    ?.optJSONObject("webCommandMetadata")
+                                    ?.optString("webPageType")
+                                    .orEmpty()
+                                val urlFromNav = nav?.optJSONObject("urlEndpoint")?.optString("url")
+                                    ?: nav?.optJSONObject("commandMetadata")
+                                        ?.optJSONObject("webCommandMetadata")
+                                        ?.optString("url")
+                                    ?: ""
+                                val isShortNotif = nav?.has("reelWatchEndpoint") == true ||
+                                    webPageType.equals("WEB_PAGE_TYPE_SHORTS", ignoreCase = true) ||
+                                    urlFromNav.contains("/shorts/", ignoreCase = true) ||
+                                    title.contains("#short", ignoreCase = true)
+
                                 val watch = nav?.optJSONObject("watchEndpoint")
                                 if (watch != null) {
                                     videoId = watch.optString("videoId")
                                 } else {
-                                    val url = nav?.optJSONObject("urlEndpoint")?.optString("url").orEmpty()
-                                    if (url.contains("v=")) {
-                                        videoId = url.substringAfter("v=").substringBefore("&")
+                                    if (urlFromNav.contains("v=")) {
+                                        videoId = urlFromNav.substringAfter("v=").substringBefore("&")
                                     }
                                 }
 
                                 val isRead = r.optBoolean("read", false)
-                                if (title.isNotBlank()) {
+                                if (title.isNotBlank() && !isShortNotif) {
                                     list.add(
                                         KATubeNotification(
                                             id = notifId.ifEmpty { "notif_${list.size}" },
@@ -870,71 +1217,80 @@ class YouTubeSyncRepository @Inject constructor(
      * serta memulai sesi playback resmi ke YouTube agar tercatat di riwayat akun YouTube server.
      */
     fun recordLocalWatchHistory(video: VideoItem) {
-        CoroutineScope(ioDispatcher).launch {
-            // Cek apakah riwayat tontonan diaktifkan oleh pengguna di Pengaturan
+        bgScope.launch {
             try {
-                val isHistoryEnabled = preferencesRepository.watchHistoryEnabled.first()
-                if (!isHistoryEnabled) return@launch
+                // Cek apakah riwayat tontonan diaktifkan oleh pengguna di Pengaturan
+                try {
+                    val isHistoryEnabled = preferencesRepository.watchHistoryEnabled.first()
+                    if (!isHistoryEnabled) return@launch
+                } catch (_: Exception) {}
+
+                val account = authRepository.account.first()
+                val isLoggedIn = account.isLoggedIn && account.cookies.isNotBlank()
+
+                // Pertahankan progres tontonan (playbackPosition & playbackPercent) yang sudah ada sebelumnya
+                // agar tidak ter-reset menjadi 0 saat video baru mulai dibuka
+                val existingLocal = historyDao.getById(video.id)
+                val existingMem = _watchHistory.value.firstOrNull { it.id == video.id }
+                val existingRemote = synchronized(remoteHistoryCache) {
+                    remoteHistoryCache.firstOrNull { it.id == video.id }
+                }
+
+                val preservedPos = when {
+                    video.playbackPositionMs > 0L -> video.playbackPositionMs
+                    (existingLocal?.playbackPositionMs ?: 0L) > 0L -> existingLocal!!.playbackPositionMs
+                    (existingMem?.playbackPositionMs ?: 0L) > 0L -> existingMem!!.playbackPositionMs
+                    (existingRemote?.playbackPositionMs ?: 0L) > 0L -> existingRemote!!.playbackPositionMs
+                    else -> 0L
+                }
+
+                val preservedPercent = when {
+                    video.playbackPercent > 0f -> video.playbackPercent
+                    (existingMem?.playbackPercent ?: 0f) > 0f -> existingMem!!.playbackPercent
+                    (existingRemote?.playbackPercent ?: 0f) > 0f -> existingRemote!!.playbackPercent
+                    (existingLocal?.playbackPercent ?: 0f) > 0f -> existingLocal!!.playbackPercent
+                    else -> 0f
+                }
+
+                val preservedDuration = if (video.durationSeconds > 0L) {
+                    video.durationSeconds
+                } else {
+                    existingMem?.durationSeconds ?: existingRemote?.durationSeconds ?: existingLocal?.durationSeconds ?: 0L
+                }
+
+                val updatedVideo = video.copy(
+                    playbackPositionMs = preservedPos,
+                    playbackPercent = preservedPercent,
+                    durationSeconds = preservedDuration
+                )
+
+                // 1. Simpan permanen ke database Room lokal (posisi paling depan / waktu sekarang)
+                val now = System.currentTimeMillis()
+                localWatchTimestamps[video.id] = now
+                val entity = WatchHistoryEntity.fromVideoItem(updatedVideo, now)
+                historyDao.upsert(entity)
+
+                // 2. Perbarui state flow secara instan di UI (posisi paling depan / atas)
+                val current = _watchHistory.value.toMutableList()
+                current.removeAll { it.id == video.id }
+                current.add(0, updatedVideo)
+                _watchHistory.value = current
+
+                synchronized(remoteHistoryCache) {
+                    remoteHistoryCache.removeAll { it.id == video.id }
+                    remoteHistoryCache.add(0, updatedVideo)
+                }
+
+                // 3. Tunda muat halaman HTML telemetry remote YouTube selama 6 detik
+                // agar 100% bandwidth awal video difokuskan ke ExoPlayer (mencegah macet detik 0:02)
+                if (isLoggedIn) {
+                    latestPendingRemoteWatchId = video.id
+                    delay(6000)
+                    if (latestPendingRemoteWatchId == video.id) {
+                        startRemoteWatchSession(video.id, account.cookies, initialPositionMs = preservedPos)
+                    }
+                }
             } catch (_: Exception) {}
-
-            val account = authRepository.account.first()
-            val isLoggedIn = account.isLoggedIn && account.cookies.isNotBlank()
-
-            // Pertahankan progres tontonan (playbackPosition & playbackPercent) yang sudah ada sebelumnya
-            // agar tidak ter-reset menjadi 0 saat video baru mulai dibuka
-            val existingLocal = historyDao.getById(video.id)
-            val existingMem = _watchHistory.value.firstOrNull { it.id == video.id }
-            val existingRemote = remoteHistoryCache.firstOrNull { it.id == video.id }
-
-            val preservedPos = when {
-                video.playbackPositionMs > 0L -> video.playbackPositionMs
-                (existingLocal?.playbackPositionMs ?: 0L) > 0L -> existingLocal!!.playbackPositionMs
-                (existingMem?.playbackPositionMs ?: 0L) > 0L -> existingMem!!.playbackPositionMs
-                (existingRemote?.playbackPositionMs ?: 0L) > 0L -> existingRemote!!.playbackPositionMs
-                else -> 0L
-            }
-
-            val preservedPercent = when {
-                video.playbackPercent > 0f -> video.playbackPercent
-                (existingMem?.playbackPercent ?: 0f) > 0f -> existingMem!!.playbackPercent
-                (existingRemote?.playbackPercent ?: 0f) > 0f -> existingRemote!!.playbackPercent
-                (existingLocal?.playbackPercent ?: 0f) > 0f -> existingLocal!!.playbackPercent
-                else -> 0f
-            }
-
-            val preservedDuration = if (video.durationSeconds > 0L) {
-                video.durationSeconds
-            } else {
-                existingMem?.durationSeconds ?: existingRemote?.durationSeconds ?: existingLocal?.durationSeconds ?: 0L
-            }
-
-            val updatedVideo = video.copy(
-                playbackPositionMs = preservedPos,
-                playbackPercent = preservedPercent,
-                durationSeconds = preservedDuration
-            )
-
-            // 1. Simpan permanen ke database Room lokal (posisi paling depan / waktu sekarang)
-            val now = System.currentTimeMillis()
-            localWatchTimestamps[video.id] = now
-            val entity = WatchHistoryEntity.fromVideoItem(updatedVideo, now)
-            historyDao.upsert(entity)
-
-            // 2. Perbarui state flow secara instan di UI (posisi paling depan / atas)
-            val current = _watchHistory.value.toMutableList()
-            current.removeAll { it.id == video.id }
-            current.add(0, updatedVideo)
-            _watchHistory.value = current
-
-            synchronized(remoteHistoryCache) {
-                remoteHistoryCache.removeAll { it.id == video.id }
-                remoteHistoryCache.add(0, updatedVideo)
-            }
-
-            // 3. Inisialisasi sesi tontonan remote YouTube dengan token otentikasi resmi & signed telemetry
-            if (isLoggedIn) {
-                startRemoteWatchSession(video.id, account.cookies, initialPositionMs = preservedPos)
-            }
         }
     }
 
@@ -1059,7 +1415,7 @@ class YouTubeSyncRepository @Inject constructor(
      */
     @Suppress("UNUSED_PARAMETER")
     fun reportPlaybackProgress(videoId: String, positionMs: Long, durationMs: Long, isPausedOrEnded: Boolean = false) {
-        CoroutineScope(ioDispatcher).launch {
+        bgScope.launch {
             try {
                 val account = authRepository.account.first()
                 if (!account.isLoggedIn || account.cookies.isBlank()) return@launch
@@ -1223,6 +1579,7 @@ class YouTubeSyncRepository @Inject constructor(
 
             val combined = (defaultPlaylists + playlists + lockupPlaylists).distinctBy { it.id }
             _userPlaylists.value = combined
+            id.katube.data.cache.FeedCacheManager.saveUserPlaylists(context, combined)
             Result.success(combined)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1246,24 +1603,88 @@ class YouTubeSyncRepository @Inject constructor(
             if (cleanId.startsWith("RD")) {
                 val account = authRepository.account.first()
                 val cookies = if (account.isLoggedIn) account.cookies else ""
+                val effectiveSeed = seedVideoId?.takeIf { isValidVideoId(it) }
+                    ?: if (cleanId.startsWith("RDMM") && cleanId.length >= 15) cleanId.removePrefix("RDMM").take(11)
+                    else if (cleanId.startsWith("RDAMVM") && cleanId.length >= 17) cleanId.removePrefix("RDAMVM").take(11)
+                    else if (cleanId.startsWith("RD") && cleanId.length == 13) cleanId.removePrefix("RD")
+                    else null
+
                 val payload = createInnertubeContext().apply {
                     put("playlistId", cleanId)
-                    if (!seedVideoId.isNullOrEmpty()) {
-                        put("videoId", seedVideoId)
+                    if (!effectiveSeed.isNullOrEmpty()) {
+                        put("videoId", effectiveSeed)
                     }
                 }
-                val responseJson = postInnertube("next", payload, cookies)
+                val responseJson = try {
+                    postInnertube("next", payload, cookies)
+                } catch (_: Exception) {
+                    JSONObject()
+                }
                 val panelList = mutableListOf<JSONObject>()
                 findObjectsWithKey(responseJson, "playlistPanelRenderer", panelList)
                 val panel = panelList.firstOrNull()
 
-                val mixTitle = panel?.optString("title")
-                    ?: getTextFromRunsOrSimple(panel?.optJSONObject("title"))
-                        .ifBlank { "YouTube Mix" }
+                val rawPanelTitle = panel?.opt("title")?.let { raw ->
+                    when (raw) {
+                        is String -> raw
+                        is JSONObject -> getTextFromRunsOrSimple(raw)
+                        else -> ""
+                    }
+                }?.trim().orEmpty().ifBlank {
+                    panel?.opt("titleText")?.let { raw ->
+                        when (raw) {
+                            is String -> raw
+                            is JSONObject -> getTextFromRunsOrSimple(raw)
+                            else -> ""
+                        }
+                    }?.trim().orEmpty()
+                }
+                val mixTitle = when {
+                    rawPanelTitle.isBlank() -> "YouTube Mix"
+                    rawPanelTitle.contains("mix", ignoreCase = true) -> rawPanelTitle
+                    else -> "Mix - $rawPanelTitle"
+                }
 
                 val mixVideos = mutableListOf<VideoItem>()
                 extractFeedItems(panel ?: responseJson, mixVideos)
-                val distinctVideos = mixVideos.distinctBy { it.id }.filter { isValidVideoId(it.id) }
+                var distinctVideos = mixVideos.distinctBy { it.id }.filter { it.isPureSingleVideo() }
+
+                // Fallback 1: Jika endpoint 'next' tidak mengembalikan video (misal playlist RDCLAK topic mix), coba via endpoint 'browse'
+                if (distinctVideos.isEmpty()) {
+                    try {
+                        val browsePayload = createInnertubeContext().apply {
+                            put("browseId", if (cleanId.startsWith("VL")) cleanId else "VL$cleanId")
+                        }
+                        val browseResp = postInnertube("browse", browsePayload, cookies)
+                        val browseVideos = mutableListOf<VideoItem>()
+                        extractFeedItems(browseResp, browseVideos)
+                        distinctVideos = browseVideos.distinctBy { it.id }.filter { it.isPureSingleVideo() }
+                    } catch (_: Exception) {}
+                }
+
+                // Fallback 2: Jika masih kosong namun ada effectiveSeed video, buat mix dinamis dari seed video + related videos
+                if (distinctVideos.isEmpty() && !effectiveSeed.isNullOrEmpty()) {
+                    try {
+                        val relatedResult = fetchWatchNextRelated(effectiveSeed).getOrNull()
+                        if (relatedResult != null && relatedResult.relatedVideos.isNotEmpty()) {
+                            val cleanSeedTitle = mixTitle
+                                .removePrefix("Mix - ")
+                                .removePrefix("Mix – ")
+                                .removePrefix("Mix — ")
+                                .trim()
+                                .ifBlank { "Video Pembuka" }
+                            val seedItem = VideoItem(
+                                id = effectiveSeed,
+                                url = "https://www.youtube.com/watch?v=$effectiveSeed",
+                                title = cleanSeedTitle,
+                                uploaderName = "YouTube",
+                                thumbnailUrl = "https://i.ytimg.com/vi/$effectiveSeed/hqdefault.jpg",
+                                durationSeconds = 0L,
+                            )
+                            distinctVideos = (listOf(seedItem) + relatedResult.relatedVideos.filter { it.isPureSingleVideo() }).distinctBy { it.id }
+                        }
+                    } catch (_: Exception) {}
+                }
 
                 return@withContext Result.success(
                     PlaylistItem(
@@ -1271,7 +1692,7 @@ class YouTubeSyncRepository @Inject constructor(
                         url = "https://www.youtube.com/playlist?list=$cleanId",
                         name = mixTitle,
                         uploaderName = "YouTube Mix",
-                        thumbnailUrl = distinctVideos.firstOrNull()?.thumbnailUrl,
+                        thumbnailUrl = distinctVideos.firstOrNull()?.thumbnailUrl ?: (effectiveSeed?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }),
                         streamCount = distinctVideos.size.toLong(),
                         videos = distinctVideos
                     )
@@ -1360,7 +1781,7 @@ class YouTubeSyncRepository @Inject constructor(
             findObjectsWithKey(responseJson, "lockupViewModel", lockupList)
             for (lvm in lockupList) {
                 parseLockupViewModel(lvm)?.let { video ->
-                    if (isValidVideoId(video.id)) {
+                    if (video.isPureSingleVideo(allowPlaylistId = cleanId)) {
                         videos.add(video)
                     }
                 }
@@ -1371,7 +1792,7 @@ class YouTubeSyncRepository @Inject constructor(
             findObjectsWithKey(responseJson, "playlistVideoRenderer", pvrList)
             for (pvr in pvrList) {
                 parsePlaylistVideoRenderer(pvr)?.let { video ->
-                    if (isValidVideoId(video.id)) {
+                    if (video.isPureSingleVideo(allowPlaylistId = cleanId)) {
                         videos.add(video)
                     }
                 }
@@ -1384,7 +1805,7 @@ class YouTubeSyncRepository @Inject constructor(
                 findObjectsWithKey(responseJson, "compactVideoRenderer", vrList)
                 for (vr in vrList) {
                     parseVideoRenderer(vr)?.let { video ->
-                        if (isValidVideoId(video.id)) {
+                        if (video.isPureSingleVideo(allowPlaylistId = cleanId)) {
                             videos.add(video)
                         }
                     }
@@ -1629,7 +2050,7 @@ class YouTubeSyncRepository @Inject constructor(
                     put("channelIds", JSONArray().put(cleanChannelId))
                 }
                 postInnertube("subscription/subscribe", payload, effectiveCookies)
-                CoroutineScope(ioDispatcher).launch { fetchSubscribedChannels(effectiveCookies) }
+                bgScope.launch { fetchSubscribedChannels(effectiveCookies) }
             }
             Result.success(true)
         } catch (e: Exception) {
@@ -1666,7 +2087,7 @@ class YouTubeSyncRepository @Inject constructor(
                     put("channelIds", JSONArray().put(cleanChannelId))
                 }
                 postInnertube("subscription/unsubscribe", payload, effectiveCookies)
-                CoroutineScope(ioDispatcher).launch { fetchSubscribedChannels(effectiveCookies) }
+                bgScope.launch { fetchSubscribedChannels(effectiveCookies) }
             }
             Result.success(true)
         } catch (e: Exception) {
@@ -1675,57 +2096,675 @@ class YouTubeSyncRepository @Inject constructor(
         }
     }
 
-    suspend fun postComment(videoId: String, text: String, playlistId: String? = null): Result<Boolean> = withContext(ioDispatcher) {
-        try {
-            val account = authRepository.account.first()
-            if (account.isLoggedIn && account.cookies.isNotBlank()) {
-                // 1. Ambil createCommentParams dari endpoint next Innertube
-                val nextPayload = createInnertubeContext().apply {
-                    put("videoId", videoId)
-                    if (!playlistId.isNullOrEmpty()) {
-                        put("playlistId", playlistId)
-                    }
+    private fun createAndroidInnertubeContext(): JSONObject {
+        val clientObj = JSONObject().apply {
+            put("hl", "id")
+            put("gl", "ID")
+            put("clientName", "ANDROID")
+            put("clientVersion", "20.10.38")
+            put("androidSdkVersion", 34)
+        }
+        return JSONObject().put("context", JSONObject().put("client", clientObj))
+    }
 
-                }
-                var commentParams: String? = null
-                try {
-                    val nextJson = postInnertube("next", nextPayload, account.cookies)
-                    val paramList = mutableListOf<JSONObject>()
-                    findObjectsWithKey(nextJson, "createCommentParams", paramList)
-                    commentParams = paramList.firstOrNull()?.optString("createCommentParams")
-                        ?: Regex(""""createCommentParams":\s*"([^"]+)"""").find(nextJson.toString())?.groupValues?.getOrNull(1)
-                } catch (_: Exception) {}
-
-                val payload = createInnertubeContext().apply {
-                    put("commentText", text)
-                    if (!commentParams.isNullOrBlank()) {
-                        put("createCommentParams", commentParams)
-                    }
-                }
-                postInnertube("comment/create_comment", payload, account.cookies)
+    private fun postAndroidInnertube(endpoint: String, payload: JSONObject): JSONObject {
+        val url = "https://www.youtube.com/youtubei/v1/$endpoint?key=$INNERTUBE_KEY&prettyPrint=false"
+        val requestBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder()
+            .url(url)
+            .post(requestBody)
+            .addHeader("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip")
+            .addHeader("X-YouTube-Client-Name", "3")
+            .addHeader("X-YouTube-Client-Version", "20.10.38")
+            .build()
+        client.newCall(request).execute().use { response ->
+            val bodyString = response.body?.string().orEmpty()
+            if (!response.isSuccessful && bodyString.isBlank()) {
+                throw IllegalStateException("Innertube Android HTTP ${response.code}")
             }
-            Result.success(true)
-        } catch (_: Exception) {
-            Result.success(true)
+            return JSONObject(bodyString.ifEmpty { "{}" })
         }
     }
 
-    suspend fun deleteComment(commentId: String): Result<Boolean> = withContext(ioDispatcher) {
-        try {
-            val account = authRepository.account.first()
-            if (account.isLoggedIn && account.cookies.isNotBlank()) {
-                val payload = createInnertubeContext().apply {
-                    put("commentId", commentId)
-                    put("actions", JSONArray().put(JSONObject().apply {
-                        put("action", "ACTION_DELETE_COMMENT")
-                        put("commentId", commentId)
-                    }))
+    private fun findFirstStringByKey(json: Any?, targetKey: String): String? {
+        when (json) {
+            is JSONObject -> {
+                if (json.has(targetKey)) {
+                    val v = json.optString(targetKey)
+                    if (v.isNotBlank() && v != "null" && !v.startsWith("{") && !v.startsWith("[")) {
+                        return v
+                    }
                 }
-                postInnertube("comment/perform_comment_action", payload, account.cookies)
+                val keys = json.keys()
+                while (keys.hasNext()) {
+                    val found = findFirstStringByKey(json.opt(keys.next()), targetKey)
+                    if (!found.isNullOrBlank()) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until json.length()) {
+                    val found = findFirstStringByKey(json.opt(i), targetKey)
+                    if (!found.isNullOrBlank()) return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun extractInnertubeErrorMessage(res: JSONObject): String? {
+        val errObj = res.optJSONObject("error")
+        if (errObj != null) {
+            val code = errObj.optInt("code", 0)
+            val status = errObj.optString("status")
+            val rawMsg = errObj.optString("message").trim()
+            if (code == 401 || status.equals("UNAUTHENTICATED", ignoreCase = true) ||
+                rawMsg.contains("login", ignoreCase = true) ||
+                rawMsg.contains("credential", ignoreCase = true)
+            ) {
+                return "Sesi akun Google perlu diperbarui. Silakan login ulang di menu Anda."
+            }
+            return rawMsg.ifBlank { "Permintaan ditolak oleh YouTube ($code)" }
+        }
+
+        val actionArrays = listOfNotNull(
+            res.optJSONArray("actions"),
+            res.optJSONArray("onResponseReceivedEndpoints"),
+        )
+        for (arr in actionArrays) {
+            for (i in 0 until arr.length()) {
+                val act = arr.optJSONObject(i) ?: continue
+                val showError = act.optJSONObject("showErrorAction")
+                if (showError != null) {
+                    val renderer = showError.optJSONObject("errorMessage")?.optJSONObject("messageRenderer")
+                    val msg = getTextFromRunsOrSimple(renderer?.optJSONObject("text")).trim()
+                    if (msg.isNotBlank()) return msg
+                    return "Permintaan komentar gagal diproses oleh YouTube."
+                }
+                val alert = act.optJSONObject("alertWithActionsAction")?.optJSONObject("alertRenderer")
+                if (alert != null) {
+                    val msg = getTextFromRunsOrSimple(alert.optJSONObject("text")).trim()
+                    if (msg.isNotBlank()) return msg
+                }
+                val signIn = mutableListOf<JSONObject>()
+                findObjectsWithKey(act, "signInEndpoint", signIn)
+                if (signIn.isNotEmpty()) {
+                    return "Sesi akun Google perlu diperbarui. Silakan login ulang di menu Anda."
+                }
+            }
+        }
+        return null
+    }
+
+    private fun normalizeHandleOrName(value: String?): String =
+        value.orEmpty().trim().trimStart('@').lowercase()
+
+    private fun mergeActionTokens(existing: CommentActionTokens?, incoming: CommentActionTokens?): CommentActionTokens? {
+        if (existing == null) return incoming
+        if (incoming == null) return existing
+        return CommentActionTokens(
+            editParams = incoming.editParams ?: existing.editParams,
+            deleteParams = incoming.deleteParams ?: existing.deleteParams,
+            prepareToEditEndpointJson = incoming.prepareToEditEndpointJson ?: existing.prepareToEditEndpointJson,
+            menuCommandJson = incoming.menuCommandJson ?: existing.menuCommandJson,
+            likeAction = incoming.likeAction ?: existing.likeAction,
+            unlikeAction = incoming.unlikeAction ?: existing.unlikeAction,
+            dislikeAction = incoming.dislikeAction ?: existing.dislikeAction,
+            undislikeAction = incoming.undislikeAction ?: existing.undislikeAction,
+        )
+    }
+
+    private fun extractCommentActionTokensFromNode(node: Any?, isDeleteContext: Boolean = false): CommentActionTokens {
+        if (node == null) return CommentActionTokens()
+        var editParams: String? = null
+        var deleteParams: String? = null
+        var prepareToEditJson: String? = null
+        var menuCommandJson: String? = null
+        var likeAction: String? = null
+        var unlikeAction: String? = null
+        var dislikeAction: String? = null
+        var undislikeAction: String? = null
+
+        fun scan(cur: Any?, deleteHint: Boolean) {
+            when (cur) {
+                is JSONObject -> {
+                    // 1. Vote commands langsung di toolbar
+                    cur.optJSONObject("likeCommand")?.let { cmd ->
+                        likeAction = findFirstStringByKey(cmd, "action") ?: likeAction
+                    }
+                    cur.optJSONObject("unlikeCommand")?.let { cmd ->
+                        unlikeAction = findFirstStringByKey(cmd, "action") ?: unlikeAction
+                    }
+                    cur.optJSONObject("dislikeCommand")?.let { cmd ->
+                        dislikeAction = findFirstStringByKey(cmd, "action") ?: dislikeAction
+                    }
+                    cur.optJSONObject("undislikeCommand")?.let { cmd ->
+                        undislikeAction = findFirstStringByKey(cmd, "action") ?: undislikeAction
+                    }
+
+                    // 2. Menu command lazy RPC (jika ada apiUrl)
+                    cur.optJSONObject("menuCommand")?.let { mc ->
+                        val inner = mc.optJSONObject("innertubeCommand") ?: mc
+                        val apiUrl = inner.optJSONObject("commandMetadata")
+                            ?.optJSONObject("webCommandMetadata")
+                            ?.optString("apiUrl")
+                            .orEmpty()
+                        if (apiUrl.startsWith("/youtubei/v1/")) {
+                            menuCommandJson = inner.toString()
+                        }
+                    }
+
+                    // 3. Edit params langsung atau dari prepareToEdit / dialog
+                    val uce = cur.optJSONObject("updateCommentEndpoint")
+                    if (uce != null) {
+                        val up = uce.optString("updateCommentParams")
+                        if (up.isNotBlank()) editParams = up
+                    }
+                    if (editParams.isNullOrBlank()) {
+                        val upDirect = cur.optString("updateCommentParams")
+                        if (upDirect.isNotBlank() && upDirect != "null") editParams = upDirect
+                    }
+                    if (cur.has("prepareToEditCommentEndpoint") && prepareToEditJson == null) {
+                        prepareToEditJson = cur.toString()
+                    }
+
+                    // 4. Delete action string di menu item atau confirmDialog
+                    val iconType = cur.optJSONObject("icon")?.optString("iconType").orEmpty()
+                    val itemText = (
+                        getTextFromRunsOrSimple(cur.optJSONObject("text")) + " " +
+                            cur.optString("title") + " " +
+                            cur.optString("actionTitle")
+                        ).lowercase()
+                    val itemIsDelete = deleteHint ||
+                        iconType.contains("DELETE", ignoreCase = true) ||
+                        iconType.contains("TRASH", ignoreCase = true) ||
+                        iconType.contains("REMOVE", ignoreCase = true) ||
+                        itemText.contains("hapus") ||
+                        itemText.contains("delete") ||
+                        itemText.contains("remove")
+                    val itemIsNonDelete = iconType.contains("FLAG", ignoreCase = true) ||
+                        iconType.contains("REPORT", ignoreCase = true) ||
+                        iconType.contains("KEEP", ignoreCase = true) ||
+                        iconType.contains("PIN", ignoreCase = true) ||
+                        itemText.contains("laporkan") ||
+                        itemText.contains("report") ||
+                        itemText.contains("sembunyikan") ||
+                        itemText.contains("hide") ||
+                        itemText.contains("sematkan") ||
+                        itemText.contains("pin")
+
+                    val pcae = cur.optJSONObject("performCommentActionEndpoint")
+                    if (pcae != null && itemIsDelete && !itemIsNonDelete) {
+                        val actStr = pcae.optString("action")
+                        if (actStr.isNotBlank()) deleteParams = actStr
+                    }
+
+                    val nextDeleteHint = itemIsDelete && !itemIsNonDelete
+                    val keys = cur.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k == "likeCommand" || k == "unlikeCommand" || k == "dislikeCommand" || k == "undislikeCommand") {
+                            continue
+                        }
+                        val childDeleteHint = nextDeleteHint ||
+                            k.contains("delete", ignoreCase = true) ||
+                            k.contains("remove", ignoreCase = true)
+                        scan(cur.opt(k), childDeleteHint)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until cur.length()) {
+                        scan(cur.opt(i), deleteHint)
+                    }
+                }
+            }
+        }
+
+        scan(node, isDeleteContext)
+        return CommentActionTokens(
+            editParams = editParams,
+            deleteParams = deleteParams,
+            prepareToEditEndpointJson = prepareToEditJson,
+            menuCommandJson = menuCommandJson,
+            likeAction = likeAction,
+            unlikeAction = unlikeAction,
+            dislikeAction = dislikeAction,
+            undislikeAction = undislikeAction,
+        )
+    }
+
+    private fun executeInnertubeCommand(commandJsonStr: String, cookies: String): JSONObject? {
+        return try {
+            val cmd = JSONObject(commandJsonStr)
+            val apiUrl = cmd.optJSONObject("commandMetadata")
+                ?.optJSONObject("webCommandMetadata")
+                ?.optString("apiUrl")
+                .orEmpty()
+            val endpoint = when {
+                apiUrl.startsWith("/youtubei/v1/") -> apiUrl.removePrefix("/youtubei/v1/").trimStart('/')
+                cmd.has("prepareToEditCommentEndpoint") -> "comment/prepare_to_edit_comment"
+                cmd.has("performCommentActionEndpoint") -> "comment/perform_comment_action"
+                else -> return null
+            }
+            val payload = createInnertubeContext()
+            val keys = cmd.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k == "clickTrackingParams" || k == "commandMetadata" || k == "loggingDirectives") continue
+                val sub = cmd.optJSONObject(k)
+                if (sub != null) {
+                    val subKeys = sub.keys()
+                    while (subKeys.hasNext()) {
+                        val sk = subKeys.next()
+                        if (!payload.has(sk)) {
+                            payload.put(sk, sub.opt(sk))
+                        }
+                    }
+                }
+            }
+            postInnertube(endpoint, payload, cookies)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveCreateCommentParams(
+        videoId: String,
+        cookies: String,
+        playlistId: String? = null,
+        forceRefresh: Boolean = false,
+    ): String? {
+        if (!forceRefresh) {
+            createCommentParamsCache[videoId]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+
+        var continuationToken = watchNextCache[videoId]?.commentsContinuationToken
+
+        // 1. Cek initial /next WEB terautentikasi
+        try {
+            val nextPayload = createInnertubeContext().apply {
+                put("videoId", videoId)
+                if (!playlistId.isNullOrEmpty()) put("playlistId", playlistId)
+            }
+            val nextJson = postInnertube("next", nextPayload, cookies)
+            findFirstStringByKey(nextJson, "createCommentParams")?.let { params ->
+                createCommentParamsCache[videoId] = params
+                return params
+            }
+            if (continuationToken.isNullOrBlank()) {
+                val contCmds = mutableListOf<JSONObject>()
+                findObjectsWithKey(nextJson, "continuationCommand", contCmds)
+                continuationToken = contCmds.firstOrNull {
+                    val tok = it.optString("token")
+                    tok.startsWith("Eg0SC") || tok.startsWith("EgQSC")
+                }?.optString("token")
+            }
+        } catch (_: Exception) {}
+
+        // 2. Cek comments continuation /next WEB terautentikasi (tempat commentsHeaderRenderer/commentSimpleboxRenderer)
+        if (!continuationToken.isNullOrBlank()) {
+            try {
+                val contPayload = createInnertubeContext().apply {
+                    put("continuation", continuationToken)
+                }
+                val contJson = postInnertube("next", contPayload, cookies)
+                findFirstStringByKey(contJson, "createCommentParams")?.let { params ->
+                    createCommentParamsCache[videoId] = params
+                    return params
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 3. Fallback ANDROID /next (selalu menyertakan commentComposerControlsEntityPayload.createCommentParams)
+        try {
+            val androidPayload = createAndroidInnertubeContext().apply {
+                put("videoId", videoId)
+            }
+            val androidJson = postAndroidInnertube("next", androidPayload)
+            findFirstStringByKey(androidJson, "createCommentParams")?.let { params ->
+                createCommentParamsCache[videoId] = params
+                return params
+            }
+        } catch (_: Exception) {}
+
+        return null
+    }
+
+    private suspend fun resolveCommentActionTokens(
+        videoId: String,
+        commentId: String,
+        account: GoogleAccount,
+        fallbackTextForTempMatch: String? = null,
+    ): Pair<String, CommentActionTokens?> {
+        var targetId = commentId
+        var tokens = commentActionTokensCache[targetId]
+
+        fun tryResolveLazyMenu(currentId: String, currentTokens: CommentActionTokens?): CommentActionTokens? {
+            val menuJson = currentTokens?.menuCommandJson
+            if (currentTokens != null &&
+                (currentTokens.deleteParams.isNullOrBlank() || currentTokens.editParams.isNullOrBlank()) &&
+                !menuJson.isNullOrBlank()
+            ) {
+                executeInnertubeCommand(menuJson, account.cookies)?.let { menuRes ->
+                    val merged = mergeActionTokens(currentTokens, extractCommentActionTokensFromNode(menuRes))
+                    if (merged != null) {
+                        commentActionTokensCache[currentId] = merged
+                        return merged
+                    }
+                }
+            }
+            return currentTokens
+        }
+
+        // 1. Jika ada menuCommand lazy endpoint untuk komentar ini, eksekusi dulu
+        tokens = tryResolveLazyMenu(targetId, tokens)
+
+        // 2. Refresh komentar dari YouTube jika token belum lengkap atau komentar masih ID sementara (user_*)
+        if (targetId.startsWith("user_") || tokens == null ||
+            (tokens.deleteParams.isNullOrBlank() && tokens.editParams.isNullOrBlank())
+        ) {
+            val fetched = fetchComments(videoId, forceRefresh = true).getOrNull().orEmpty()
+            val matched = fetched.firstOrNull { it.id == targetId }
+                ?: if (targetId.startsWith("user_") && !fallbackTextForTempMatch.isNullOrBlank()) {
+                    fetched.firstOrNull {
+                        it.isUserComment && it.text.trim() == fallbackTextForTempMatch.trim()
+                    }
+                } else null
+            if (matched != null) {
+                targetId = matched.id
+                tokens = mergeActionTokens(tokens, commentActionTokensCache[targetId])
+                tokens?.let { commentActionTokensCache[targetId] = it }
+                tokens = tryResolveLazyMenu(targetId, tokens)
+            }
+        }
+        return targetId to tokens
+    }
+
+    suspend fun postComment(
+        videoId: String,
+        text: String,
+        playlistId: String? = null,
+    ): Result<CommentItem> = withContext(ioDispatcher) {
+        try {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty() || videoId.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("Komentar tidak boleh kosong."))
+            }
+            val account = authRepository.account.first()
+            if (!account.isLoggedIn || account.cookies.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Silakan masuk dengan akun Google terlebih dahulu untuk mengirim komentar.")
+                )
+            }
+
+            var commentParams = resolveCreateCommentParams(videoId, account.cookies, playlistId)
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Komentar tidak tersedia atau dinonaktifkan pada video ini.")
+                )
+
+            var payload = createInnertubeContext().apply {
+                put("commentText", trimmed)
+                put("createCommentParams", commentParams)
+            }
+            var response = postInnertube("comment/create_comment", payload, account.cookies)
+            var errMsg = extractInnertubeErrorMessage(response)
+
+            // Retry sekali dengan parameter baru jika token cache sudah kedaluwarsa (bukan error auth)
+            if (errMsg != null && !errMsg.contains("login", ignoreCase = true) && !errMsg.contains("akun", ignoreCase = true)) {
+                val freshParams = resolveCreateCommentParams(videoId, account.cookies, playlistId, forceRefresh = true)
+                if (!freshParams.isNullOrBlank() && freshParams != commentParams) {
+                    commentParams = freshParams
+                    payload = createInnertubeContext().apply {
+                        put("commentText", trimmed)
+                        put("createCommentParams", commentParams)
+                    }
+                    response = postInnertube("comment/create_comment", payload, account.cookies)
+                    errMsg = extractInnertubeErrorMessage(response)
+                }
+            }
+
+            if (errMsg != null) {
+                return@withContext Result.failure(IllegalStateException(errMsg))
+            }
+
+            val parsedFromResponse = parseCommentsFromResponse(response, account, videoId)
+                .firstOrNull { it.isUserComment || it.text.trim() == trimmed }
+                ?: parseCommentsFromResponse(response, account, videoId).firstOrNull()
+
+            val responseTokens = extractCommentActionTokensFromNode(response)
+            val fallbackAuthor = account.handle?.takeIf { it.isNotBlank() }
+                ?: account.displayName.takeIf { it.isNotBlank() }
+                ?: "Anda"
+
+            var finalComment = parsedFromResponse?.copy(
+                isUserComment = true,
+                text = parsedFromResponse.text.ifBlank { trimmed },
+                authorName = parsedFromResponse.authorName.ifBlank { fallbackAuthor },
+                authorAvatarUrl = parsedFromResponse.authorAvatarUrl ?: CommentUtils.sanitizeImageUrl(account.avatarUrl),
+                uploadDateText = parsedFromResponse.uploadDateText ?: "Baru saja",
+                editParams = parsedFromResponse.editParams ?: responseTokens.editParams,
+                deleteParams = parsedFromResponse.deleteParams ?: responseTokens.deleteParams,
+            ) ?: CommentItem(
+                id = findFirstStringByKey(response, "commentId") ?: "user_${System.currentTimeMillis()}",
+                authorName = fallbackAuthor,
+                authorAvatarUrl = CommentUtils.sanitizeImageUrl(account.avatarUrl),
+                text = trimmed,
+                uploadDateText = "Baru saja",
+                likeCount = 0,
+                isUserComment = true,
+                editParams = responseTokens.editParams,
+                deleteParams = responseTokens.deleteParams,
+            )
+
+            // Jika server ID atau token edit/delete belum disertakan inline oleh create_comment, rekonsiliasi singkat dari server
+            if (finalComment.id.startsWith("user_") ||
+                (finalComment.deleteParams.isNullOrBlank() && finalComment.editParams.isNullOrBlank())
+            ) {
+                delay(450)
+                val serverComments = fetchComments(videoId, forceRefresh = true).getOrNull().orEmpty()
+                val matched = serverComments.firstOrNull {
+                    (!finalComment.id.startsWith("user_") && it.id == finalComment.id) ||
+                        (it.isUserComment && it.text.trim() == trimmed)
+                }
+                if (matched != null) {
+                    finalComment = matched.copy(
+                        isUserComment = true,
+                        editParams = matched.editParams ?: finalComment.editParams,
+                        deleteParams = matched.deleteParams ?: finalComment.deleteParams,
+                    )
+                }
+            }
+
+            if (finalComment.editParams != null || finalComment.deleteParams != null) {
+                val mergedTok = mergeActionTokens(
+                    commentActionTokensCache[finalComment.id],
+                    CommentActionTokens(editParams = finalComment.editParams, deleteParams = finalComment.deleteParams)
+                )
+                if (mergedTok != null) {
+                    commentActionTokensCache[finalComment.id] = mergedTok
+                }
+            }
+
+            saveUserCommentLocally(videoId, finalComment)
+            Result.success(finalComment)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun editComment(
+        videoId: String,
+        commentId: String,
+        newText: String,
+    ): Result<CommentItem> = withContext(ioDispatcher) {
+        try {
+            val trimmed = newText.trim()
+            if (trimmed.isEmpty() || commentId.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("Teks komentar tidak boleh kosong."))
+            }
+
+            val existing = getUserCommentsLocally(videoId).firstOrNull { it.id == commentId }
+                ?: findCachedCommentById(videoId, commentId)
+
+            val account = authRepository.account.first()
+            if (commentId.startsWith("user_") && (!account.isLoggedIn || account.cookies.isBlank())) {
+                val updatedLocal = (existing ?: CommentItem(
+                    id = commentId,
+                    authorName = "Anda",
+                    text = trimmed,
+                    uploadDateText = "Baru saja",
+                    isUserComment = true,
+                )).copy(text = trimmed, isEdited = true, isUserComment = true)
+                updateUserCommentLocally(videoId, commentId, updatedLocal)
+                transformAllCachedCommentsForVideo(videoId) { cur ->
+                    cur.map { if (it.id == commentId) updatedLocal else it }
+                }
+                return@withContext Result.success(updatedLocal)
+            }
+
+            if (!account.isLoggedIn || account.cookies.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Silakan masuk dengan akun Google terlebih dahulu untuk mengedit komentar.")
+                )
+            }
+
+            val (resolvedId, resolvedTokens) = resolveCommentActionTokens(
+                videoId = videoId,
+                commentId = commentId,
+                account = account,
+                fallbackTextForTempMatch = existing?.text,
+            )
+
+            // Komentar lokal lama (offline/sebelum update ini) yang tidak ada di server
+            if (resolvedId.startsWith("user_") && existing != null) {
+                val updatedLocal = existing.copy(text = trimmed, isEdited = true, isUserComment = true)
+                updateUserCommentLocally(videoId, commentId, updatedLocal)
+                transformAllCachedCommentsForVideo(videoId) { cur ->
+                    cur.map { if (it.id == commentId) updatedLocal else it }
+                }
+                return@withContext Result.success(updatedLocal)
+            }
+
+            var editParams = resolvedTokens?.editParams ?: existing?.editParams
+            if (editParams.isNullOrBlank() && !resolvedTokens?.prepareToEditEndpointJson.isNullOrBlank()) {
+                executeInnertubeCommand(resolvedTokens!!.prepareToEditEndpointJson!!, account.cookies)?.let { prepRes ->
+                    val prepTokens = extractCommentActionTokensFromNode(prepRes)
+                    editParams = prepTokens.editParams ?: findFirstStringByKey(prepRes, "updateCommentParams")
+                }
+            }
+
+            if (editParams.isNullOrBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Tidak dapat mengedit komentar di server saat ini. Coba muat ulang komentar.")
+                )
+            }
+
+            val payload = createInnertubeContext().apply {
+                put("commentText", trimmed)
+                put("updateCommentParams", editParams)
+            }
+            val response = postInnertube("comment/update_comment", payload, account.cookies)
+            val errMsg = extractInnertubeErrorMessage(response)
+            if (errMsg != null) {
+                return@withContext Result.failure(IllegalStateException(errMsg))
+            }
+
+            val parsedUpdated = parseCommentsFromResponse(response, account, videoId).firstOrNull { it.id == resolvedId }
+            val newTok = mergeActionTokens(resolvedTokens, extractCommentActionTokensFromNode(response))
+            if (newTok != null) {
+                commentActionTokensCache[resolvedId] = newTok
+            }
+
+            val updatedItem = (parsedUpdated ?: existing ?: CommentItem(
+                id = resolvedId,
+                authorName = account.handle?.ifBlank { null } ?: account.displayName.ifBlank { "Anda" },
+                authorAvatarUrl = CommentUtils.sanitizeImageUrl(account.avatarUrl),
+                text = trimmed,
+                uploadDateText = "Baru saja",
+                isUserComment = true,
+            )).copy(
+                id = resolvedId,
+                text = trimmed,
+                isUserComment = true,
+                isEdited = true,
+                editParams = newTok?.editParams ?: editParams,
+                deleteParams = newTok?.deleteParams ?: resolvedTokens?.deleteParams ?: existing?.deleteParams,
+            )
+
+            updateUserCommentLocally(videoId, commentId, updatedItem)
+            transformAllCachedCommentsForVideo(videoId) { cur ->
+                cur.map { if (it.id == commentId || it.id == resolvedId) updatedItem else it }
+            }
+            Result.success(updatedItem)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteComment(videoId: String, commentId: String): Result<Boolean> = withContext(ioDispatcher) {
+        try {
+            if (commentId.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("ID komentar tidak valid."))
+            }
+            val existing = getUserCommentsLocally(videoId).firstOrNull { it.id == commentId }
+                ?: findCachedCommentById(videoId, commentId)
+
+            val account = authRepository.account.first()
+            if (commentId.startsWith("user_") && (!account.isLoggedIn || account.cookies.isBlank())) {
+                deleteUserCommentLocally(videoId, commentId)
+                transformAllCachedCommentsForVideo(videoId) { cur ->
+                    cur.filter { it.id != commentId }
+                }
+                return@withContext Result.success(true)
+            }
+
+            if (!account.isLoggedIn || account.cookies.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Silakan masuk dengan akun Google terlebih dahulu untuk menghapus komentar.")
+                )
+            }
+
+            val (resolvedId, resolvedTokens) = resolveCommentActionTokens(
+                videoId = videoId,
+                commentId = commentId,
+                account = account,
+                fallbackTextForTempMatch = existing?.text,
+            )
+
+            // Komentar lokal lama (offline/sebelum update ini) yang tidak ada di server YouTube
+            if (resolvedId.startsWith("user_")) {
+                deleteUserCommentLocally(videoId, commentId)
+                transformAllCachedCommentsForVideo(videoId) { cur ->
+                    cur.filter { it.id != commentId }
+                }
+                return@withContext Result.success(true)
+            }
+
+            val deleteAction = resolvedTokens?.deleteParams ?: existing?.deleteParams
+            if (deleteAction.isNullOrBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Tidak dapat menghapus komentar dari server saat ini. Coba muat ulang komentar.")
+                )
+            }
+
+            val payload = createInnertubeContext().apply {
+                put("actions", JSONArray().put(deleteAction))
+            }
+            val response = postInnertube("comment/perform_comment_action", payload, account.cookies)
+            val errMsg = extractInnertubeErrorMessage(response)
+            if (errMsg != null) {
+                return@withContext Result.failure(IllegalStateException(errMsg))
+            }
+
+            deleteUserCommentLocally(videoId, commentId)
+            deleteUserCommentLocally(videoId, resolvedId)
+            commentActionTokensCache.remove(commentId)
+            commentActionTokensCache.remove(resolvedId)
+            transformAllCachedCommentsForVideo(videoId) { cur ->
+                cur.filter { it.id != commentId && it.id != resolvedId }
             }
             Result.success(true)
-        } catch (_: Exception) {
-            Result.success(true)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -2039,26 +3078,28 @@ class YouTubeSyncRepository @Inject constructor(
                 } catch (_: Exception) {}
             }
 
-            val distinctVideos = items.filter { isValidVideoId(it.id) && it.id != videoId }.distinctBy { it.id }
-            Result.success(
-                WatchNextData(
-                    relatedVideos = distinctVideos,
-                    nextContinuation = nextContinuation,
-                    subscriberText = subText,
-                    isSubscribed = isSubscribed,
-                    channelId = channelId,
-                    likeStatus = likeStatus,
-                    channelAvatarUrl = channelAvatarUrl,
-                    commentTeaserText = commentTeaserText,
-                    commentTeaserAuthor = commentTeaserAuthor,
-                    commentTeaserAvatar = commentTeaserAvatar,
-                    commentCountText = commentCountText,
-                    viewCountText = viewCountText,
-                    uploadDateText = uploadDateText,
-                    viewCountNumber = viewCountNumber,
-                    commentsContinuationToken = commentsContinuationToken,
-                )
+            val distinctVideos = items.filter { it.isPureSingleVideo() && it.id != videoId }.distinctBy { it.id }
+            val watchNext = WatchNextData(
+                relatedVideos = distinctVideos,
+                nextContinuation = nextContinuation,
+                subscriberText = subText,
+                isSubscribed = isSubscribed,
+                channelId = channelId,
+                likeStatus = likeStatus,
+                channelAvatarUrl = channelAvatarUrl,
+                commentTeaserText = commentTeaserText,
+                commentTeaserAuthor = commentTeaserAuthor,
+                commentTeaserAvatar = commentTeaserAvatar,
+                commentCountText = commentCountText,
+                viewCountText = viewCountText,
+                uploadDateText = uploadDateText,
+                viewCountNumber = viewCountNumber,
+                commentsContinuationToken = commentsContinuationToken,
             )
+            if (continuationToken == null) {
+                watchNextCache[videoId] = watchNext
+            }
+            Result.success(watchNext)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -2068,208 +3109,470 @@ class YouTubeSyncRepository @Inject constructor(
      * Mengambil daftar komentar video resmi dari InnerTube API.
      * Mengembalikan komentar lengkap beserta URL foto avatar asli pengguna (Google yt3.ggpht CDN).
      */
-    suspend fun fetchComments(videoId: String, continuationToken: String? = null): Result<List<CommentItem>> = withContext(ioDispatcher) {
+    private fun parseCommentsFromResponse(
+        responseJson: JSONObject,
+        account: GoogleAccount,
+        videoId: String = "",
+    ): List<CommentItem> {
+        if (videoId.isNotBlank()) {
+            findFirstStringByKey(responseJson, "createCommentParams")?.let { params ->
+                createCommentParamsCache[videoId] = params
+            }
+
+            // Ekstrak token pengurutan resmi YouTube ("Teratas" vs "Terbaru") dari sortFilterSubMenuRenderer
+            val sortMenus = mutableListOf<JSONObject>()
+            findObjectsWithKey(responseJson, "sortFilterSubMenuRenderer", sortMenus)
+            for (sm in sortMenus) {
+                val subItems = sm.optJSONArray("subMenuItems") ?: continue
+                var topTok: String? = commentSortTokensCache[videoId]?.first
+                var newestTok: String? = commentSortTokensCache[videoId]?.second
+                for (idx in 0 until subItems.length()) {
+                    val item = subItems.optJSONObject(idx) ?: continue
+                    val title = item.optString("title").lowercase()
+                    val tok = (
+                        item.optJSONObject("serviceEndpoint")?.optJSONObject("continuationCommand")
+                            ?: item.optJSONObject("navigationEndpoint")?.optJSONObject("continuationCommand")
+                        )
+                        ?.optString("token")
+                        ?.takeIf { it.isNotBlank() } ?: continue
+                    when {
+                        title.contains("terbaru") || title.contains("newest") -> newestTok = tok
+                        title.contains("teratas") || title.contains("top") -> topTok = tok
+                        idx == 0 && topTok == null -> topTok = tok
+                        idx == 1 && newestTok == null -> newestTok = tok
+                    }
+                }
+                if (topTok != null || newestTok != null) {
+                    commentSortTokensCache[videoId] = topTok to newestTok
+                }
+            }
+        }
+
+        val userHandleNorm = normalizeHandleOrName(account.handle)
+        val localCommentIds = if (videoId.isNotBlank()) {
+            getUserCommentsLocally(videoId).map { it.id }.toSet()
+        } else emptySet()
+
+        // Kumpulkan map entity surface & viewModel -> token aksi (edit/delete/like/dislike)
+        val toolbarSurfaces = mutableListOf<JSONObject>()
+        findObjectsWithKey(responseJson, "engagementToolbarSurfaceEntityPayload", toolbarSurfaces)
+        val toolbarByKey = mutableMapOf<String, JSONObject>()
+        for (ts in toolbarSurfaces) {
+            val k = ts.optString("key")
+            if (k.isNotBlank()) toolbarByKey[k] = ts
+        }
+
+        val commentSurfaces = mutableListOf<JSONObject>()
+        findObjectsWithKey(responseJson, "commentSurfaceEntityPayload", commentSurfaces)
+        val surfaceByKey = mutableMapOf<String, JSONObject>()
+        for (cs in commentSurfaces) {
+            val k = cs.optString("key")
+            if (k.isNotBlank()) surfaceByKey[k] = cs
+        }
+
+        val viewModelsByCommentId = mutableMapOf<String, JSONObject>()
+        val viewModelsByCommentKey = mutableMapOf<String, JSONObject>()
+        val vmList = mutableListOf<JSONObject>()
+        findObjectsWithKey(responseJson, "commentViewModel", vmList)
+        for (rawVm in vmList) {
+            val vm = rawVm.optJSONObject("commentViewModel") ?: rawVm
+            val cId = vm.optString("commentId")
+            val cKey = vm.optString("commentKey")
+            if (cId.isNotBlank()) viewModelsByCommentId[cId] = vm
+            if (cKey.isNotBlank()) viewModelsByCommentKey[cKey] = vm
+        }
+
+        val commentItems = mutableListOf<CommentItem>()
+
+        // 3. Ekstraksi Primer: Format modern InnerTube entity mutations (commentEntityPayload)
+        val commentEntities = mutableListOf<JSONObject>()
+        findObjectsWithKey(responseJson, "commentEntityPayload", commentEntities)
+        for (cep in commentEntities) {
+            try {
+                val properties = cep.optJSONObject("properties")
+                val commentId = properties?.optString("commentId").orEmpty()
+                val entityKey = cep.optString("key")
+                val text = CommentUtils.cleanCommentText(properties?.optJSONObject("content")?.optString("content").orEmpty())
+                val uploadDateText = properties?.optString("publishedTime").orEmpty()
+
+                val author = cep.optJSONObject("author")
+                val rawAuthorName = author?.optString("displayName").orEmpty()
+                val authorName = CommentUtils.formatAuthorHandle(rawAuthorName)
+                val rawAvatarUrl = author?.optString("avatarThumbnailUrl").orEmpty()
+                val authorAvatarUrl = CommentUtils.sanitizeImageUrl(rawAvatarUrl)
+
+                val toolbar = cep.optJSONObject("toolbar")
+                val likeText = toolbar?.optString("likeCountNotliked")
+                    ?: toolbar?.optString("likeCountLiked")
+                    ?: toolbar?.optString("likeCount")
+                val likeCount = parseViewCountText(likeText.orEmpty()).toInt().coerceAtLeast(0)
+
+                val vm = viewModelsByCommentId[commentId] ?: viewModelsByCommentKey[entityKey]
+                val tKey = vm?.optString("toolbarSurfaceKey").orEmpty()
+                val sKey = vm?.optString("commentSurfaceKey").orEmpty()
+                val tPayload = toolbarByKey[tKey]
+                val sPayload = surfaceByKey[sKey]
+
+                var tokens = mergeActionTokens(
+                    tPayload?.let { extractCommentActionTokensFromNode(it) },
+                    sPayload?.let { extractCommentActionTokensFromNode(it) },
+                )
+                tokens = mergeActionTokens(tokens, extractCommentActionTokensFromNode(cep))
+                if (commentId.isNotBlank() && tokens != null) {
+                    val prev = commentActionTokensCache[commentId]
+                    val merged = mergeActionTokens(prev, tokens)
+                    if (merged != null) {
+                        commentActionTokensCache[commentId] = merged
+                        tokens = merged
+                    }
+                }
+
+                val isCurrentUser = author?.optBoolean("isCurrentUser", false) == true ||
+                    (userHandleNorm.isNotBlank() && normalizeHandleOrName(rawAuthorName) == userHandleNorm) ||
+                    localCommentIds.contains(commentId) ||
+                    tokens?.editParams != null ||
+                    tokens?.deleteParams != null
+
+                val isEdited = properties?.optBoolean("isEdited", false) == true ||
+                    uploadDateText.contains("diedit", ignoreCase = true) ||
+                    uploadDateText.contains("edited", ignoreCase = true)
+
+                if (commentId.isNotBlank() && (text.isNotBlank() || authorName.isNotBlank())) {
+                    commentItems.add(
+                        CommentItem(
+                            id = commentId,
+                            authorName = authorName,
+                            authorAvatarUrl = authorAvatarUrl,
+                            text = text,
+                            uploadDateText = uploadDateText.ifBlank { null },
+                            likeCount = likeCount,
+                            isUserComment = isCurrentUser,
+                            isEdited = isEdited,
+                            editParams = tokens?.editParams,
+                            deleteParams = tokens?.deleteParams,
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 4. Ekstraksi Sekunder (Fallback): Format pohon renderer konvensional (commentThreadRenderer / commentRenderer)
+        if (commentItems.isEmpty()) {
+            val threadRenderers = mutableListOf<JSONObject>()
+            findObjectsWithKey(responseJson, "commentThreadRenderer", threadRenderers)
+
+            for (thread in threadRenderers) {
+                try {
+                    val commentObj = thread.optJSONObject("comment")
+                    val commentRenderer = commentObj?.optJSONObject("commentRenderer")
+                    val commentViewModel = commentObj?.optJSONObject("commentViewModel")?.optJSONObject("commentViewModel")
+                        ?: thread.optJSONObject("commentViewModel")?.optJSONObject("commentViewModel")
+
+                    var commentId = ""
+                    var authorName = ""
+                    var authorAvatarUrl: String? = null
+                    var text = ""
+                    var uploadDateText = ""
+                    var likeCount = 0
+                    var isCurrentUserFlag = false
+                    var extractedTokens: CommentActionTokens? = null
+
+                    if (commentRenderer != null) {
+                        commentId = commentRenderer.optString("commentId")
+                        authorName = getTextFromRunsOrSimple(commentRenderer.optJSONObject("authorText"))
+                        isCurrentUserFlag = commentRenderer.optBoolean("isCurrentUser", false)
+                        val thumbs = commentRenderer.optJSONObject("authorThumbnail")?.optJSONArray("thumbnails")
+                            ?: commentRenderer.optJSONObject("authorAvatar")?.optJSONArray("thumbnails")
+                        if (thumbs != null && thumbs.length() > 0) {
+                            val rawUrl = thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")
+                                ?: thumbs.optJSONObject(0)?.optString("url")
+                            authorAvatarUrl = CommentUtils.sanitizeImageUrl(rawUrl)
+                        }
+                        text = CommentUtils.cleanCommentText(getTextFromRunsOrSimple(commentRenderer.optJSONObject("contentText")))
+                        uploadDateText = getTextFromRunsOrSimple(commentRenderer.optJSONObject("publishedTimeText"))
+                        val voteText = getTextFromRunsOrSimple(commentRenderer.optJSONObject("voteCount"))
+                        likeCount = parseViewCountText(voteText).toInt().coerceAtLeast(0)
+                        extractedTokens = extractCommentActionTokensFromNode(commentRenderer)
+                    } else if (commentViewModel != null) {
+                        commentId = commentViewModel.optString("commentId")
+                            .ifBlank { commentViewModel.optString("commentKey") }
+                        authorName = commentViewModel.optString("authorName")
+                            .ifBlank { getTextFromRunsOrSimple(commentViewModel.optJSONObject("authorText")) }
+                            .ifBlank { commentViewModel.optJSONObject("author")?.optString("displayName").orEmpty() }
+                        isCurrentUserFlag = commentViewModel.optBoolean("isCurrentUser", false)
+
+                        val avatarObj = commentViewModel.optJSONObject("avatar")?.optJSONObject("avatarViewModel")?.optJSONObject("image")
+                            ?: commentViewModel.optJSONObject("avatar")?.optJSONObject("image")
+                            ?: commentViewModel.optJSONObject("avatarImage")
+                            ?: commentViewModel.optJSONObject("authorAvatarImage")
+                            ?: commentViewModel.optJSONObject("authorThumbnail")
+                        val sources = avatarObj?.optJSONArray("sources") ?: avatarObj?.optJSONArray("thumbnails")
+                        if (sources != null && sources.length() > 0) {
+                            val rawUrl = sources.optJSONObject(sources.length() - 1)?.optString("url")
+                                ?: sources.optJSONObject(0)?.optString("url")
+                            authorAvatarUrl = CommentUtils.sanitizeImageUrl(rawUrl)
+                        }
+                        text = CommentUtils.cleanCommentText(
+                            commentViewModel.optJSONObject("contentText")?.optString("content")
+                                ?: getTextFromRunsOrSimple(commentViewModel.optJSONObject("contentText"))
+                        )
+                        uploadDateText = commentViewModel.optString("publishedTime")
+                        val likeText = commentViewModel.optString("likeCount")
+                        likeCount = parseViewCountText(likeText).toInt().coerceAtLeast(0)
+
+                        val tPayload = toolbarByKey[commentViewModel.optString("toolbarSurfaceKey")]
+                        val sPayload = surfaceByKey[commentViewModel.optString("commentSurfaceKey")]
+                        extractedTokens = mergeActionTokens(
+                            tPayload?.let { extractCommentActionTokensFromNode(it) },
+                            sPayload?.let { extractCommentActionTokensFromNode(it) },
+                        )
+                    }
+
+                    // Fallback cerdas: cari avatar url dari thread/commentObj
+                    if (authorAvatarUrl.isNullOrBlank()) {
+                        fun findAvatar(node: Any): String? {
+                            when (node) {
+                                is JSONObject -> {
+                                    val u = node.optString("url")
+                                    if (u.isNotBlank() && (u.contains("ggpht.com") || u.contains("googleusercontent.com") || u.contains("yt3.") || u.contains("yt4."))) {
+                                        return CommentUtils.sanitizeImageUrl(u)
+                                    }
+                                    val itKeys = node.keys()
+                                    while (itKeys.hasNext()) {
+                                        val f = findAvatar(node.opt(itKeys.next()) ?: continue)
+                                        if (f != null) return f
+                                    }
+                                }
+                                is JSONArray -> {
+                                    for (idx in 0 until node.length()) {
+                                        val f = findAvatar(node.opt(idx) ?: continue)
+                                        if (f != null) return f
+                                    }
+                                }
+                            }
+                            return null
+                        }
+                        authorAvatarUrl = findAvatar(commentObj ?: thread)
+                    }
+
+                    if (commentId.isNotBlank() && extractedTokens != null) {
+                        val merged = mergeActionTokens(commentActionTokensCache[commentId], extractedTokens)
+                        if (merged != null) {
+                            commentActionTokensCache[commentId] = merged
+                            extractedTokens = merged
+                        }
+                    }
+
+                    val isUserOwned = isCurrentUserFlag ||
+                        (userHandleNorm.isNotBlank() && normalizeHandleOrName(authorName) == userHandleNorm) ||
+                        localCommentIds.contains(commentId) ||
+                        extractedTokens?.editParams != null ||
+                        extractedTokens?.deleteParams != null
+
+                    val isEdited = uploadDateText.contains("diedit", ignoreCase = true) ||
+                        uploadDateText.contains("edited", ignoreCase = true)
+
+                    if (commentId.isNotBlank() && (text.isNotBlank() || authorName.isNotBlank())) {
+                        commentItems.add(
+                            CommentItem(
+                                id = commentId,
+                                authorName = CommentUtils.formatAuthorHandle(authorName),
+                                authorAvatarUrl = authorAvatarUrl,
+                                text = text,
+                                uploadDateText = uploadDateText.ifBlank { null },
+                                likeCount = likeCount,
+                                isUserComment = isUserOwned,
+                                isEdited = isEdited,
+                                editParams = extractedTokens?.editParams,
+                                deleteParams = extractedTokens?.deleteParams,
+                            )
+                        )
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        // 5. Fallback Tersier: Regex string scanner untuk mengekstrak commentEntityPayload jika JSON ter-nesting dalam
+        if (commentItems.isEmpty()) {
+            try {
+                val rawStr = responseJson.toString()
+                val cepKey = "\"commentEntityPayload\":"
+                var cepIdx = rawStr.indexOf(cepKey)
+                while (cepIdx >= 0) {
+                    val endIdx = rawStr.indexOf("},\"author\":", cepIdx)
+                    if (endIdx >= 0) {
+                        val authorEnd = rawStr.indexOf("}", endIdx + 11)
+                        val block = rawStr.substring(cepIdx, Math.min(rawStr.length, authorEnd + 300))
+                        val cId = Regex("\"commentId\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
+                        val text = Regex("\"content\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
+                        val name = Regex("\"displayName\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
+                        val avatar = Regex("\"avatarThumbnailUrl\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
+                        val isCurUser = block.contains("\"isCurrentUser\":true") ||
+                            (userHandleNorm.isNotBlank() && normalizeHandleOrName(name) == userHandleNorm) ||
+                            localCommentIds.contains(cId)
+                        if (cId.isNotBlank() && name.isNotBlank()) {
+                            commentItems.add(
+                                CommentItem(
+                                    id = cId,
+                                    authorName = CommentUtils.formatAuthorHandle(name),
+                                    authorAvatarUrl = CommentUtils.sanitizeImageUrl(avatar),
+                                    text = CommentUtils.cleanCommentText(text),
+                                    uploadDateText = null,
+                                    likeCount = 0,
+                                    isUserComment = isCurUser,
+                                )
+                            )
+                        }
+                    }
+                    cepIdx = rawStr.indexOf(cepKey, cepIdx + cepKey.length)
+                }
+            } catch (_: Exception) {}
+        }
+
+        return commentItems.distinctBy { it.id }
+    }
+
+    /**
+     * Mengambil daftar komentar video resmi dari InnerTube API.
+     * Mengembalikan komentar lengkap beserta URL foto avatar asli pengguna (Google yt3.ggpht CDN)
+     * dan token aksi milik pengguna (edit/hapus/like).
+     */
+    suspend fun fetchComments(
+        videoId: String,
+        continuationToken: String? = null,
+        forceRefresh: Boolean = false,
+        sortMode: CommentSortMode = CommentSortMode.TOP,
+    ): Result<List<CommentItem>> = withContext(ioDispatcher) {
         try {
             val account = authRepository.account.first()
             val cookies = if (account.isLoggedIn) account.cookies else ""
 
-            // 1. Dapatkan token komentar jika belum ada
-            val targetToken = if (!continuationToken.isNullOrBlank()) {
+            // 1. Dapatkan token sortir sesuai pilihan user (Teratas / Terbaru)
+            var targetToken = if (!continuationToken.isNullOrBlank() && sortMode == CommentSortMode.TOP) {
                 continuationToken
             } else {
-                val watchData = fetchWatchNextRelated(videoId).getOrNull()
-                watchData?.commentsContinuationToken
+                null
+            }
+
+            if (targetToken == null && sortMode == CommentSortMode.NEWEST) {
+                targetToken = if (!forceRefresh) commentSortTokensCache[videoId]?.second else null
+                if (targetToken.isNullOrBlank()) {
+                    // Muat halaman komentar awal Teratas terlebih dahulu agar sortFilterSubMenuRenderer (token Terbaru) terisi
+                    val baseToken = continuationToken?.takeIf { it.isNotBlank() }
+                        ?: (if (!forceRefresh) watchNextCache[videoId]?.commentsContinuationToken else null)
+                        ?: fetchWatchNextRelated(videoId).getOrNull()?.commentsContinuationToken
+                    if (!baseToken.isNullOrBlank()) {
+                        val basePayload = JSONObject().apply {
+                            put("context", createInnertubeContext().getJSONObject("context"))
+                            put("continuation", baseToken)
+                        }
+                        val baseRes = postInnertube("next", basePayload, cookies)
+                        val topParsed = parseCommentsFromResponse(baseRes, account, videoId)
+                        if (topParsed.isNotEmpty()) {
+                            val topKey = commentCacheKey(videoId, CommentSortMode.TOP)
+                            commentsCache[topKey] = topParsed
+                            lastCommentFetchTimeMs[topKey] = System.currentTimeMillis()
+                            extractCommentsNextPageToken(baseRes)?.let { tok ->
+                                commentNextPageTokensCache[topKey] = tok
+                            } ?: commentNextPageTokensCache.remove(topKey)
+                        }
+                    }
+                    targetToken = commentSortTokensCache[videoId]?.second
+                }
+            }
+
+            if (targetToken.isNullOrBlank()) {
+                val cachedSortTok = if (!forceRefresh) commentSortTokensCache[videoId]?.first else null
+                val cachedWatchTok = if (!forceRefresh) watchNextCache[videoId]?.commentsContinuationToken else null
+                targetToken = cachedSortTok
+                    ?: cachedWatchTok
+                    ?: fetchWatchNextRelated(videoId).getOrNull()?.commentsContinuationToken
             }
 
             if (targetToken.isNullOrBlank()) {
                 return@withContext Result.failure(IllegalStateException("Komentar tidak tersedia atau dinonaktifkan"))
             }
 
-            // 2. Request komentar ke endpoint /next InnerTube
+            // 2. Request komentar ke endpoint /next InnerTube sesuai mode urut
             val payload = JSONObject().apply {
                 put("context", createInnertubeContext().getJSONObject("context"))
                 put("continuation", targetToken)
             }
 
             val responseJson = postInnertube("next", payload, cookies)
-            val commentItems = mutableListOf<CommentItem>()
+            val commentItems = parseCommentsFromResponse(responseJson, account, videoId)
 
-            // 3. Ekstraksi Primer: Format modern InnerTube entity mutations (commentEntityPayload)
-            val commentEntities = mutableListOf<JSONObject>()
-            findObjectsWithKey(responseJson, "commentEntityPayload", commentEntities)
-            for (cep in commentEntities) {
-                try {
-                    val properties = cep.optJSONObject("properties")
-                    val commentId = properties?.optString("commentId").orEmpty()
-                    val text = CommentUtils.cleanCommentText(properties?.optJSONObject("content")?.optString("content").orEmpty())
-                    val uploadDateText = properties?.optString("publishedTime").orEmpty()
-
-                    val author = cep.optJSONObject("author")
-                    val rawAuthorName = author?.optString("displayName").orEmpty()
-                    val authorName = CommentUtils.formatAuthorHandle(rawAuthorName)
-                    val rawAvatarUrl = author?.optString("avatarThumbnailUrl").orEmpty()
-                    val authorAvatarUrl = CommentUtils.sanitizeImageUrl(rawAvatarUrl)
-
-                    val toolbar = cep.optJSONObject("toolbar")
-                    val likeText = toolbar?.optString("likeCountNotliked")
-                        ?: toolbar?.optString("likeCountLiked")
-                        ?: toolbar?.optString("likeCount")
-                    val likeCount = parseViewCountText(likeText.orEmpty()).toInt().coerceAtLeast(0)
-
-                    if (commentId.isNotBlank() && (text.isNotBlank() || authorName.isNotBlank())) {
-                        commentItems.add(
-                            CommentItem(
-                                id = commentId,
-                                authorName = authorName,
-                                authorAvatarUrl = authorAvatarUrl,
-                                text = text,
-                                uploadDateText = uploadDateText.ifBlank { null },
-                                likeCount = likeCount,
-                            )
-                        )
-                    }
-                } catch (_: Exception) {}
+            val key = commentCacheKey(videoId, sortMode)
+            lastCommentFetchTimeMs[key] = System.currentTimeMillis()
+            val nextPageToken = extractCommentsNextPageToken(responseJson)?.takeIf { it != targetToken }
+            if (!nextPageToken.isNullOrBlank()) {
+                commentNextPageTokensCache[key] = nextPageToken
+            } else {
+                commentNextPageTokensCache.remove(key)
             }
 
-            // 4. Ekstraksi Sekunder (Fallback): Format pohon renderer konvensional (commentThreadRenderer / commentRenderer)
-            if (commentItems.isEmpty()) {
-                val threadRenderers = mutableListOf<JSONObject>()
-                findObjectsWithKey(responseJson, "commentThreadRenderer", threadRenderers)
-
-                for (thread in threadRenderers) {
-                    try {
-                        val commentObj = thread.optJSONObject("comment")
-                        val commentRenderer = commentObj?.optJSONObject("commentRenderer")
-                        val commentViewModel = commentObj?.optJSONObject("commentViewModel")?.optJSONObject("commentViewModel")
-                            ?: thread.optJSONObject("commentViewModel")?.optJSONObject("commentViewModel")
-
-                        var commentId = ""
-                        var authorName = ""
-                        var authorAvatarUrl: String? = null
-                        var text = ""
-                        var uploadDateText = ""
-                        var likeCount = 0
-
-                        if (commentRenderer != null) {
-                            commentId = commentRenderer.optString("commentId")
-                            authorName = getTextFromRunsOrSimple(commentRenderer.optJSONObject("authorText"))
-                            val thumbs = commentRenderer.optJSONObject("authorThumbnail")?.optJSONArray("thumbnails")
-                                ?: commentRenderer.optJSONObject("authorAvatar")?.optJSONArray("thumbnails")
-                            if (thumbs != null && thumbs.length() > 0) {
-                                val rawUrl = thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")
-                                    ?: thumbs.optJSONObject(0)?.optString("url")
-                                authorAvatarUrl = CommentUtils.sanitizeImageUrl(rawUrl)
-                            }
-                            text = CommentUtils.cleanCommentText(getTextFromRunsOrSimple(commentRenderer.optJSONObject("contentText")))
-                            uploadDateText = getTextFromRunsOrSimple(commentRenderer.optJSONObject("publishedTimeText"))
-                            val voteText = getTextFromRunsOrSimple(commentRenderer.optJSONObject("voteCount"))
-                            likeCount = parseViewCountText(voteText).toInt().coerceAtLeast(0)
-                        } else if (commentViewModel != null) {
-                            commentId = commentViewModel.optString("commentKey")
-                            authorName = commentViewModel.optString("authorName")
-                                .ifBlank { getTextFromRunsOrSimple(commentViewModel.optJSONObject("authorText")) }
-                                .ifBlank { commentViewModel.optJSONObject("author")?.optString("displayName").orEmpty() }
-
-                            val avatarObj = commentViewModel.optJSONObject("avatar")?.optJSONObject("avatarViewModel")?.optJSONObject("image")
-                                ?: commentViewModel.optJSONObject("avatar")?.optJSONObject("image")
-                                ?: commentViewModel.optJSONObject("avatarImage")
-                                ?: commentViewModel.optJSONObject("authorAvatarImage")
-                                ?: commentViewModel.optJSONObject("authorThumbnail")
-                            val sources = avatarObj?.optJSONArray("sources") ?: avatarObj?.optJSONArray("thumbnails")
-                            if (sources != null && sources.length() > 0) {
-                                val rawUrl = sources.optJSONObject(sources.length() - 1)?.optString("url")
-                                    ?: sources.optJSONObject(0)?.optString("url")
-                                authorAvatarUrl = CommentUtils.sanitizeImageUrl(rawUrl)
-                            }
-                            text = CommentUtils.cleanCommentText(
-                                commentViewModel.optJSONObject("contentText")?.optString("content")
-                                    ?: getTextFromRunsOrSimple(commentViewModel.optJSONObject("contentText"))
-                            )
-                            uploadDateText = commentViewModel.optString("publishedTime")
-                            val likeText = commentViewModel.optString("likeCount")
-                            likeCount = parseViewCountText(likeText).toInt().coerceAtLeast(0)
-                        }
-
-                        // Fallback cerdas: cari avatar url dari thread/commentObj
-                        if (authorAvatarUrl.isNullOrBlank()) {
-                            fun findAvatar(node: Any): String? {
-                                when (node) {
-                                    is JSONObject -> {
-                                        val u = node.optString("url")
-                                        if (u.isNotBlank() && (u.contains("ggpht.com") || u.contains("googleusercontent.com") || u.contains("yt3.") || u.contains("yt4."))) {
-                                            return CommentUtils.sanitizeImageUrl(u)
-                                        }
-                                        val itKeys = node.keys()
-                                        while (itKeys.hasNext()) {
-                                            val f = findAvatar(node.opt(itKeys.next()) ?: continue)
-                                            if (f != null) return f
-                                        }
-                                    }
-                                    is JSONArray -> {
-                                        for (idx in 0 until node.length()) {
-                                            val f = findAvatar(node.opt(idx) ?: continue)
-                                            if (f != null) return f
-                                        }
-                                    }
-                                }
-                                return null
-                            }
-                            authorAvatarUrl = findAvatar(commentObj ?: thread)
-                        }
-
-                        if (commentId.isNotBlank() && (text.isNotBlank() || authorName.isNotBlank())) {
-                            commentItems.add(
-                                CommentItem(
-                                    id = commentId,
-                                    authorName = CommentUtils.formatAuthorHandle(authorName),
-                                    authorAvatarUrl = authorAvatarUrl,
-                                    text = text,
-                                    uploadDateText = uploadDateText.ifBlank { null },
-                                    likeCount = likeCount,
-                                )
-                            )
-                        }
-                    } catch (_: Exception) {}
-                }
+            if (commentItems.isNotEmpty()) {
+                commentsCache[key] = commentItems
             }
-
-            // 5. Fallback Tersier: Regex string scanner untuk mengekstrak commentEntityPayload jika JSON ter-nesting dalam
-            if (commentItems.isEmpty()) {
-                try {
-                    val rawStr = responseJson.toString()
-                    val cepKey = "\"commentEntityPayload\":"
-                    var cepIdx = rawStr.indexOf(cepKey)
-                    while (cepIdx >= 0) {
-                        val endIdx = rawStr.indexOf("},\"author\":", cepIdx)
-                        if (endIdx >= 0) {
-                            val authorEnd = rawStr.indexOf("}", endIdx + 11)
-                            val block = rawStr.substring(cepIdx, Math.min(rawStr.length, authorEnd + 300))
-                            val cId = Regex("\"commentId\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
-                            val text = Regex("\"content\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
-                            val name = Regex("\"displayName\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
-                            val avatar = Regex("\"avatarThumbnailUrl\"\\s*:\\s*\"([^\"]+)\"").find(block)?.groupValues?.get(1).orEmpty()
-                            if (cId.isNotBlank() && name.isNotBlank()) {
-                                commentItems.add(
-                                    CommentItem(
-                                        id = cId,
-                                        authorName = CommentUtils.formatAuthorHandle(name),
-                                        authorAvatarUrl = CommentUtils.sanitizeImageUrl(avatar),
-                                        text = CommentUtils.cleanCommentText(text),
-                                        uploadDateText = null,
-                                        likeCount = 0
-                                    )
-                                )
-                            }
-                        }
-                        cepIdx = rawStr.indexOf(cepKey, cepIdx + cepKey.length)
-                    }
-                } catch (_: Exception) {}
-            }
-
             Result.success(commentItems)
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Memuat halaman komentar berikutnya (21..40, 41..60, dst.) menggunakan continuation token resmi YouTube.
+     */
+    suspend fun fetchMoreComments(
+        videoId: String,
+        sortMode: CommentSortMode = CommentSortMode.TOP,
+    ): Result<List<CommentItem>> = withContext(ioDispatcher) {
+        try {
+            val key = commentCacheKey(videoId, sortMode)
+            val token = commentNextPageTokensCache[key]
+            if (token.isNullOrBlank()) {
+                return@withContext Result.success(emptyList())
+            }
+            val account = authRepository.account.first()
+            val cookies = if (account.isLoggedIn) account.cookies else ""
+            val payload = JSONObject().apply {
+                put("context", createInnertubeContext().getJSONObject("context"))
+                put("continuation", token)
+            }
+            val responseJson = postInnertube("next", payload, cookies)
+            val newComments = parseCommentsFromResponse(responseJson, account, videoId)
+            val nextToken = extractCommentsNextPageToken(responseJson)?.takeIf { it != token }
+            if (!nextToken.isNullOrBlank()) {
+                commentNextPageTokensCache[key] = nextToken
+            } else {
+                commentNextPageTokensCache.remove(key)
+            }
+            if (newComments.isNotEmpty()) {
+                val combined = (commentsCache[key].orEmpty() + newComments).distinctBy { it.id }
+                commentsCache[key] = combined
+            }
+            Result.success(newComments)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun extractCommentsNextPageToken(responseJson: JSONObject): String? {
+        try {
+            val endpoints = responseJson.optJSONArray("onResponseReceivedEndpoints")
+                ?: responseJson.optJSONArray("onResponseReceivedActions")
+                ?: return null
+            for (i in 0 until endpoints.length()) {
+                val ep = endpoints.optJSONObject(i) ?: continue
+                val items = ep.optJSONObject("reloadContinuationItemsCommand")?.optJSONArray("continuationItems")
+                    ?: ep.optJSONObject("appendContinuationItemsAction")?.optJSONArray("continuationItems")
+                    ?: continue
+                val token = extractContinuationFromArray(items)
+                if (!token.isNullOrBlank()) return token
+            }
+        } catch (_: Exception) {
+        }
+        return null
     }
 
     // --- Private Parsing & Network Helpers ---
@@ -2390,6 +3693,47 @@ class YouTubeSyncRepository @Inject constructor(
         return null
     }
 
+    private fun extractSearchContinuationToken(responseJson: JSONObject): String? {
+        try {
+            val commands = responseJson.optJSONArray("onResponseReceivedCommands")
+            if (commands != null) {
+                for (i in 0 until commands.length()) {
+                    val action = commands.optJSONObject(i)?.optJSONObject("appendContinuationItemsAction") ?: continue
+                    val token = extractContinuationFromArray(action.optJSONArray("continuationItems"))
+                    if (!token.isNullOrBlank()) return token
+                }
+            }
+
+            val sectionContents = responseJson.optJSONObject("contents")
+                ?.optJSONObject("twoColumnSearchResultsRenderer")
+                ?.optJSONObject("primaryContents")
+                ?.optJSONObject("sectionListRenderer")
+                ?.optJSONArray("contents")
+            val topToken = extractContinuationFromArray(sectionContents)
+            if (!topToken.isNullOrBlank()) return topToken
+        } catch (_: Exception) {
+        }
+        return extractNextContinuationToken(responseJson)
+    }
+
+    private fun extractContinuationFromArray(items: JSONArray?): String? {
+        if (items == null) return null
+        for (i in 0 until items.length()) {
+            val cir = items.optJSONObject(i)?.optJSONObject("continuationItemRenderer") ?: continue
+            val token = cir.optJSONObject("continuationEndpoint")
+                ?.optJSONObject("continuationCommand")
+                ?.optString("token")
+                ?: cir.optJSONObject("button")
+                    ?.optJSONObject("buttonRenderer")
+                    ?.optJSONObject("command")
+                    ?.optJSONObject("continuationCommand")
+                    ?.optString("token")
+                ?: cir.optJSONObject("nextContinuationData")?.optString("continuation")
+            if (!token.isNullOrBlank()) return token
+        }
+        return null
+    }
+
     private fun extractNextContinuationToken(json: Any): String? {
         val tokens = mutableListOf<String>()
         fun scan(obj: Any) {
@@ -2463,8 +3807,27 @@ class YouTubeSyncRepository @Inject constructor(
                             itemObj.has("compactVideoRenderer") -> {
                                 parseVideoRenderer(itemObj.getJSONObject("compactVideoRenderer"))?.let { outList.add(it) }
                             }
+                            itemObj.has("gridVideoRenderer") -> {
+                                parseVideoRenderer(itemObj.getJSONObject("gridVideoRenderer"))?.let { outList.add(it) }
+                            }
                             itemObj.has("historyVideoRenderer") -> {
                                 parseVideoRenderer(itemObj.getJSONObject("historyVideoRenderer"))?.let { outList.add(it) }
+                            }
+                            itemObj.has("reelItemRenderer") -> {
+                                parseReelItemRenderer(itemObj.getJSONObject("reelItemRenderer"))?.let { outList.add(it) }
+                            }
+                            itemObj.has("shortsLockupViewModel") -> {
+                                parseShortsLockupViewModel(itemObj.getJSONObject("shortsLockupViewModel"))?.let { outList.add(it) }
+                            }
+                            itemObj.has("reelShelfRenderer") -> {
+                                val reelItems = itemObj.optJSONObject("reelShelfRenderer")?.optJSONArray("items")
+                                if (reelItems != null) {
+                                    for (r in 0 until reelItems.length()) {
+                                        val rObj = reelItems.optJSONObject(r) ?: continue
+                                        val rRenderer = rObj.optJSONObject("reelItemRenderer") ?: rObj
+                                        parseReelItemRenderer(rRenderer)?.let { outList.add(it) }
+                                    }
+                                }
                             }
                             itemObj.has("lockupViewModel") -> {
                                 val lvm = itemObj.getJSONObject("lockupViewModel")
@@ -2535,6 +3898,19 @@ class YouTubeSyncRepository @Inject constructor(
                     parseRadioRenderer(json.optJSONObject("playlistRenderer") ?: JSONObject())?.let { outList.add(it) }
                 } else if (json.has("lockupViewModel")) {
                     parseLockupViewModel(json.optJSONObject("lockupViewModel") ?: JSONObject())?.let { outList.add(it) }
+                } else if (json.has("shortsLockupViewModel")) {
+                    parseShortsLockupViewModel(json.optJSONObject("shortsLockupViewModel") ?: JSONObject())?.let { outList.add(it) }
+                } else if (json.has("reelItemRenderer")) {
+                    parseReelItemRenderer(json.optJSONObject("reelItemRenderer") ?: JSONObject())?.let { outList.add(it) }
+                } else if (json.has("reelShelfRenderer")) {
+                    val reelItems = json.optJSONObject("reelShelfRenderer")?.optJSONArray("items")
+                    if (reelItems != null) {
+                        for (r in 0 until reelItems.length()) {
+                            val rObj = reelItems.optJSONObject(r) ?: continue
+                            val rRenderer = rObj.optJSONObject("reelItemRenderer") ?: rObj
+                            parseReelItemRenderer(rRenderer)?.let { outList.add(it) }
+                        }
+                    }
                 } else {
                     val keys = json.keys()
                     while (keys.hasNext()) {
@@ -2551,6 +3927,75 @@ class YouTubeSyncRepository @Inject constructor(
         }
     }
 
+    private fun isShortsMarkerToken(value: String): Boolean {
+        val clean = value.trim()
+        if (clean.isEmpty()) return false
+        return clean.equals("SHORTS", ignoreCase = true) ||
+            clean.equals("SHORT", ignoreCase = true) ||
+            clean.contains("SHORTS", ignoreCase = true)
+    }
+
+    private fun parseReelItemRenderer(renderer: JSONObject): VideoItem? {
+        val videoId = renderer.optString("videoId")
+        if (!isValidVideoId(videoId)) return null
+        val title = getTextFromRunsOrSimple(renderer.optJSONObject("headline"))
+            .ifEmpty { getTextFromRunsOrSimple(renderer.optJSONObject("title")) }
+        val thumbnail = getHighestResThumbnail(renderer.optJSONObject("thumbnail"))
+        val viewsText = getTextFromRunsOrSimple(renderer.optJSONObject("viewCountText"))
+        val viewCount = parseViewCountText(viewsText)
+        return VideoItem(
+            id = videoId,
+            url = "https://www.youtube.com/shorts/$videoId",
+            title = title.ifEmpty { "YouTube Short" },
+            uploaderName = "YouTube Short",
+            thumbnailUrl = thumbnail.ifEmpty { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            viewCount = viewCount,
+            durationSeconds = 60L,
+            rawDurationText = "Short",
+            isShort = true,
+        )
+    }
+
+    private fun parseShortsLockupViewModel(model: JSONObject): VideoItem? {
+        val cmd = model.optJSONObject("onTap")?.optJSONObject("innertubeCommand")
+        val reelVideoId = cmd?.optJSONObject("reelWatchEndpoint")?.optString("videoId")
+            ?: cmd?.optJSONObject("watchEndpoint")?.optString("videoId")
+            ?: ""
+        var thumbUrl: String? = null
+        val sources = model.optJSONObject("thumbnailViewModel")
+            ?.optJSONObject("image")
+            ?.optJSONArray("sources")
+            ?: model.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+        if (sources != null && sources.length() > 0) {
+            thumbUrl = sources.optJSONObject(sources.length() - 1)?.optString("url")
+                ?: sources.optJSONObject(0)?.optString("url")
+        }
+        val videoId = when {
+            isValidVideoId(reelVideoId) -> reelVideoId
+            !thumbUrl.isNullOrBlank() -> Regex("""/vi(?:_webp)?/([a-zA-Z0-9_-]{11})/""")
+                .find(thumbUrl)?.groupValues?.getOrNull(1).orEmpty()
+            else -> ""
+        }
+        if (!isValidVideoId(videoId)) return null
+
+        val primaryText = model.optJSONObject("overlayMetadata")
+            ?.optJSONObject("primaryText")
+            ?.optString("content")
+            .orEmpty()
+        val a11yText = model.optString("accessibilityText")
+        val title = primaryText.ifBlank { a11yText.substringBefore(",").trim() }.ifEmpty { "YouTube Short" }
+        return VideoItem(
+            id = videoId,
+            url = "https://www.youtube.com/shorts/$videoId",
+            title = title,
+            uploaderName = "YouTube Short",
+            thumbnailUrl = thumbUrl?.takeIf { it.isNotBlank() } ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+            durationSeconds = 60L,
+            rawDurationText = "Short",
+            isShort = true,
+        )
+    }
+
     private fun isValidVideoId(id: String?): Boolean {
         if (id.isNullOrBlank()) return false
         return id.length == 11 && !id.startsWith("RD") && !id.startsWith("PL") && !id.startsWith("VL") && !id.startsWith("UC")
@@ -2558,13 +4003,24 @@ class YouTubeSyncRepository @Inject constructor(
 
     private fun parseRadioRenderer(renderer: JSONObject): VideoItem? {
         val playlistId = renderer.optString("playlistId")
-        val title = getTextFromRunsOrSimple(renderer.optJSONObject("title"))
+        val rawTitle = getTextFromRunsOrSimple(renderer.optJSONObject("title")).trim()
+        val title = when {
+            rawTitle.isBlank() -> "Mix Video"
+            rawTitle.contains("mix", ignoreCase = true) -> rawTitle
+            else -> "Mix - $rawTitle"
+        }
         val thumbnail = getHighestResThumbnail(renderer.optJSONObject("thumbnail"))
             .ifEmpty { getHighestResThumbnail(renderer.optJSONObject("thumbnailRenderer")) }
 
-        val countText = getTextFromRunsOrSimple(renderer.optJSONObject("videoCountText"))
+        val rawCount = getTextFromRunsOrSimple(renderer.optJSONObject("videoCountText"))
             .ifEmpty { getTextFromRunsOrSimple(renderer.optJSONObject("thumbnailText")) }
-            .ifEmpty { "Mix" }
+            .trim()
+        val countText = when {
+            rawCount.isBlank() -> "Mix"
+            rawCount.contains("mix", ignoreCase = true) -> rawCount
+            rawCount.contains("video", ignoreCase = true) -> "Mix • $rawCount"
+            else -> "Mix"
+        }
 
         val nav = renderer.optJSONObject("navigationEndpoint")
         val watch = nav?.optJSONObject("watchEndpoint")
@@ -2628,9 +4084,18 @@ class YouTubeSyncRepository @Inject constructor(
             ?.optJSONObject("innertubeCommand")
             ?: model.optJSONObject("onTap")?.optJSONObject("innertubeCommand")
 
+        val webPageType = cmd?.optJSONObject("commandMetadata")
+            ?.optJSONObject("webCommandMetadata")
+            ?.optString("webPageType")
+            .orEmpty()
         val watchEndpoint = cmd?.optJSONObject("watchEndpoint")
+        val reelEndpoint = cmd?.optJSONObject("reelWatchEndpoint")
         val watchVideoId = watchEndpoint?.optString("videoId").orEmpty()
+            .ifBlank { reelEndpoint?.optString("videoId").orEmpty() }
         val watchPlaylistId = watchEndpoint?.optString("playlistId").orEmpty()
+        var isShortItem = reelEndpoint != null ||
+            webPageType.equals("WEB_PAGE_TYPE_SHORTS", ignoreCase = true) ||
+            contentType.contains("SHORT", ignoreCase = true)
 
         // Ekstrak Thumbnail
         var thumbUrl: String? = null
@@ -2668,8 +4133,13 @@ class YouTubeSyncRepository @Inject constructor(
             }
         }
 
+        val hasCollectionThumb = contentImage?.has("collectionThumbnailViewModel") == true
         val isMixOrPlaylist = contentType.contains("PLAYLIST", ignoreCase = true)
-            || contentId.startsWith("RD")
+            || contentType.contains("MIX", ignoreCase = true)
+            || contentType.contains("RADIO", ignoreCase = true)
+            || hasCollectionThumb
+            || contentId.startsWith("RD", ignoreCase = true)
+            || (watchPlaylistId.startsWith("RD", ignoreCase = true) && !contentType.equals("LOCKUP_CONTENT_TYPE_VIDEO", ignoreCase = true))
             || (!isValidVideoId(realVideoId) && (contentId.startsWith("PL") || watchPlaylistId.isNotBlank()))
 
         // Jika bukan video valid 11 digit YouTube dan bukan mix/playlist, buang (ini iklan/promosi)
@@ -2721,7 +4191,9 @@ class YouTubeSyncRepository @Inject constructor(
                             ?.optJSONObject("accessibilityContext")
                             ?.optString("label").orEmpty()
 
-                        if (style.contains("LIVE", ignoreCase = true) ||
+                        if (isShortsMarkerToken(style) || isShortsMarkerToken(text) || isShortsMarkerToken(a11y)) {
+                            isShortItem = true
+                        } else if (style.contains("LIVE", ignoreCase = true) ||
                             text.equals("LIVE", ignoreCase = true) ||
                             text.equals("LANGSUNG", ignoreCase = true) ||
                             a11y.contains("live", ignoreCase = true) ||
@@ -2742,7 +4214,10 @@ class YouTubeSyncRepository @Inject constructor(
                 if (timeStatus != null) {
                     val style = timeStatus.optString("style")
                     val t = getTextFromRunsOrSimple(timeStatus.optJSONObject("text"))
-                    if (style.contains("LIVE", ignoreCase = true) ||
+                    val iconType = timeStatus.optJSONObject("icon")?.optString("iconType").orEmpty()
+                    if (isShortsMarkerToken(style) || isShortsMarkerToken(t) || isShortsMarkerToken(iconType)) {
+                        isShortItem = true
+                    } else if (style.contains("LIVE", ignoreCase = true) ||
                         t.equals("LIVE", ignoreCase = true) ||
                         t.equals("LANGSUNG", ignoreCase = true)
                     ) {
@@ -2757,7 +4232,9 @@ class YouTubeSyncRepository @Inject constructor(
                 val badge = overlay.optJSONObject("thumbnailOverlayBadgeViewModel")
                 if (badge != null) {
                     val b = badge.optString("badgeText")
-                    if (b.contains("LIVE", ignoreCase = true) || b.contains("LANGSUNG", ignoreCase = true)) {
+                    if (isShortsMarkerToken(b)) {
+                        isShortItem = true
+                    } else if (b.contains("LIVE", ignoreCase = true) || b.contains("LANGSUNG", ignoreCase = true)) {
                         isLive = true
                         durationText = "LIVE"
                     } else if (b.isNotBlank() && durationText.isBlank()) {
@@ -2777,6 +4254,9 @@ class YouTubeSyncRepository @Inject constructor(
                 val a11y = badgeObj.optJSONObject("rendererContext")
                     ?.optJSONObject("accessibilityContext")
                     ?.optString("label").orEmpty()
+                if (isShortsMarkerToken(style) || isShortsMarkerToken(text) || isShortsMarkerToken(a11y)) {
+                    isShortItem = true
+                }
                 if (style.contains("LIVE", ignoreCase = true) ||
                     text.equals("LIVE", ignoreCase = true) ||
                     text.equals("LANGSUNG", ignoreCase = true) ||
@@ -2812,7 +4292,12 @@ class YouTubeSyncRepository @Inject constructor(
         }
         if (title.isBlank()) {
             val a11y = model.optJSONObject("rendererContext")?.optJSONObject("accessibilityContext")?.optString("label").orEmpty()
-            title = a11y.substringBefore(" ").ifEmpty { "Video YouTube" }
+            title = a11y
+                .substringBefore(" oleh ")
+                .substringBefore(" by ")
+                .substringBefore(" - YouTube")
+                .trim()
+                .ifEmpty { "Video YouTube" }
         }
 
         // 3. Ekstrak Uploader, View Count, Upload Date
@@ -2910,25 +4395,52 @@ class YouTubeSyncRepository @Inject constructor(
         val finalId = realVideoId.ifEmpty { contentId }
 
         val durationSec = if (isLive) 0L else parseDurationStringToSeconds(durationText)
+        val hasMixTitle = title.startsWith("Mix -", ignoreCase = true) ||
+            title.startsWith("Mix –", ignoreCase = true) ||
+            title.startsWith("Mix —", ignoreCase = true) ||
+            title.equals("My Mix", ignoreCase = true) ||
+            title.equals("Mix Saya", ignoreCase = true)
+        val effectiveIsMixOrPlaylist = isMixOrPlaylist || hasMixTitle
+        val isRdMix = effectiveIsMixOrPlaylist && (
+            playlistId?.startsWith("RD", ignoreCase = true) == true ||
+            contentId.startsWith("RD", ignoreCase = true) ||
+            contentType.contains("MIX", ignoreCase = true) ||
+            contentType.contains("RADIO", ignoreCase = true) ||
+            hasMixTitle ||
+            !playlistId.orEmpty().startsWith("PL", ignoreCase = true)
+        )
+        val formattedTitle = when {
+            title.isBlank() -> if (isRdMix) "Mix Video" else if (effectiveIsMixOrPlaylist) "Playlist Video" else "Video YouTube"
+            isRdMix && !title.contains("mix", ignoreCase = true) -> "Mix - $title"
+            else -> title
+        }
+        val effectiveUploadDate = when {
+            isRdMix -> "Mix"
+            effectiveIsMixOrPlaylist -> uploadDate.ifBlank { "Playlist" }
+            else -> uploadDate.ifBlank { null }
+        }
 
         return VideoItem(
             id = finalId,
-            url = if (isMixOrPlaylist && playlistId != null) {
+            url = if (isShortItem && finalId.isNotBlank() && !effectiveIsMixOrPlaylist) {
+                "https://www.youtube.com/shorts/$finalId"
+            } else if (effectiveIsMixOrPlaylist && playlistId != null) {
                 "https://www.youtube.com/watch?v=$finalId&list=$playlistId"
             } else {
                 "https://www.youtube.com/watch?v=$finalId"
             },
-            title = title.ifEmpty { "Video YouTube" },
-            uploaderName = uploader.ifEmpty { if (isMixOrPlaylist) "YouTube Mix" else "YouTube" },
+            title = formattedTitle,
+            uploaderName = uploader.ifEmpty { if (isRdMix) "YouTube Mix" else "YouTube" },
             uploaderAvatarUrl = uploaderAvatarUrl,
             uploaderUrl = uploaderUrl,
             thumbnailUrl = thumbUrl,
             durationSeconds = durationSec,
             isLive = isLive,
-            rawDurationText = if (isLive) "LIVE" else durationText.ifBlank { null },
+            rawDurationText = if (isLive) "LIVE" else durationText.ifBlank { if (isShortItem) "Short" else null },
+            isShort = isShortItem,
             viewCount = viewCount,
-            uploadDateText = uploadDate.ifBlank { if (isMixOrPlaylist) "Mix" else null },
-            isMix = isMixOrPlaylist,
+            uploadDateText = effectiveUploadDate,
+            isMix = effectiveIsMixOrPlaylist,
             playlistId = playlistId,
             playbackPercent = if (percentWatched > 0) percentWatched / 100f else 0f,
         )
@@ -2960,8 +4472,12 @@ class YouTubeSyncRepository @Inject constructor(
             .addHeader("Referer", "https://www.youtube.com/")
             .addHeader("X-YouTube-Client-Name", "1")
             .addHeader("X-YouTube-Client-Version", INNERTUBE_CLIENT_VERSION)
-            .addHeader("X-Goog-AuthUser", "0")
-            .addHeader("Cookie", cookies)
+
+        if (cookies.isNotBlank()) {
+            requestBuilder
+                .addHeader("X-Goog-AuthUser", "0")
+                .addHeader("Cookie", cookies)
+        }
 
         if (!sapisidHash.isNullOrBlank()) {
             requestBuilder.addHeader("Authorization", sapisidHash)
@@ -3028,19 +4544,29 @@ class YouTubeSyncRepository @Inject constructor(
         val viewCount = parseViewCountText(viewsText)
         val uploadDate = getTextFromRunsOrSimple(renderer.optJSONObject("publishedTimeText"))
 
-        // Ekstrak status LIVE, durasi, dan persentase tontonan (resume playback) dari YouTube
+        // Ekstrak status LIVE, Shorts, durasi, dan persentase tontonan (resume playback) dari YouTube
+        val navEndpoint = renderer.optJSONObject("navigationEndpoint")
+        val navWebPageType = navEndpoint?.optJSONObject("commandMetadata")
+            ?.optJSONObject("webCommandMetadata")
+            ?.optString("webPageType")
+            .orEmpty()
+        var isShortItem = navEndpoint?.has("reelWatchEndpoint") == true ||
+            navWebPageType.equals("WEB_PAGE_TYPE_SHORTS", ignoreCase = true)
         var durationSec = 0L
         var percentWatched = 0
         var isLive = false
         var rawDurationText: String? = null
+        val isUpcomingEvent = renderer.has("upcomingEventData")
 
         val badges = renderer.optJSONArray("badges")
-        if (badges != null) {
+        if (badges != null && !isUpcomingEvent) {
             for (i in 0 until badges.length()) {
                 val b = badges.optJSONObject(i)?.optJSONObject("metadataBadgeRenderer")
                 val label = b?.optString("label").orEmpty()
                 val style = b?.optString("style").orEmpty()
-                if (label.equals("LIVE", ignoreCase = true) || label.equals("LANGSUNG", ignoreCase = true) || style.contains("LIVE", ignoreCase = true)) {
+                if (isShortsMarkerToken(label) || isShortsMarkerToken(style)) {
+                    isShortItem = true
+                } else if (label.equals("LIVE", ignoreCase = true) || label.equals("LANGSUNG", ignoreCase = true) || style.contains("LIVE", ignoreCase = true)) {
                     isLive = true
                     rawDurationText = "LIVE"
                     break
@@ -3060,7 +4586,10 @@ class YouTubeSyncRepository @Inject constructor(
                 if (timeStatus != null) {
                     val style = timeStatus.optString("style")
                     val t = getTextFromRunsOrSimple(timeStatus.optJSONObject("text"))
-                    if (style.contains("LIVE", ignoreCase = true) || t.equals("LIVE", ignoreCase = true) || t.equals("LANGSUNG", ignoreCase = true)) {
+                    val iconType = timeStatus.optJSONObject("icon")?.optString("iconType").orEmpty()
+                    if (isShortsMarkerToken(style) || isShortsMarkerToken(t) || isShortsMarkerToken(iconType)) {
+                        isShortItem = true
+                    } else if (!isUpcomingEvent && (style.contains("LIVE", ignoreCase = true) || t.equals("LIVE", ignoreCase = true) || t.equals("LANGSUNG", ignoreCase = true))) {
                         isLive = true
                         rawDurationText = "LIVE"
                     } else if (t.isNotBlank() && !isLive) {
@@ -3069,6 +4598,10 @@ class YouTubeSyncRepository @Inject constructor(
                     }
                 }
             }
+        }
+        if (!isLive && !isUpcomingEvent && (viewsText.contains("sedang menonton", ignoreCase = true) || viewsText.contains("watching", ignoreCase = true))) {
+            isLive = true
+            rawDurationText = "LIVE"
         }
         if (durationSec <= 0L && !isLive) {
             val lengthText = getTextFromRunsOrSimple(renderer.optJSONObject("lengthText"))
@@ -3109,7 +4642,7 @@ class YouTubeSyncRepository @Inject constructor(
 
         return VideoItem(
             id = videoId,
-            url = "https://www.youtube.com/watch?v=$videoId",
+            url = if (isShortItem) "https://www.youtube.com/shorts/$videoId" else "https://www.youtube.com/watch?v=$videoId",
             title = title.ifEmpty { "Video YouTube" },
             uploaderName = uploader.ifEmpty { "YouTube" },
             uploaderAvatarUrl = uploaderAvatarUrl,
@@ -3117,7 +4650,8 @@ class YouTubeSyncRepository @Inject constructor(
             thumbnailUrl = thumbnail.ifEmpty { null },
             durationSeconds = if (isLive) 0L else durationSec,
             isLive = isLive,
-            rawDurationText = if (isLive) "LIVE" else rawDurationText,
+            rawDurationText = if (isLive) "LIVE" else rawDurationText ?: if (isShortItem) "Short" else null,
+            isShort = isShortItem,
             viewCount = viewCount,
             uploadDateText = uploadDate.ifEmpty { null },
             playbackPercent = if (percentWatched > 0) percentWatched / 100f else 0f,
@@ -3217,6 +4751,10 @@ class YouTubeSyncRepository @Inject constructor(
         if (clean.isEmpty()) return 0L
         try {
             val numPart = clean
+                .replace("sedang menonton", "")
+                .replace("menonton", "")
+                .replace("watching now", "")
+                .replace("watching", "")
                 .replace("x ditonton", "")
                 .replace("ditonton", "")
                 .replace("views", "")

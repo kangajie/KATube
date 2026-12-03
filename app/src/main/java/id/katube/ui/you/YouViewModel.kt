@@ -34,9 +34,15 @@ class YouViewModel @Inject constructor(
             initialValue = true,
         )
 
+    private var lastSyncTime = 0L
     private var lastHistoryRefreshTime = 0L
 
-    fun sync() {
+    fun sync(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSyncTime < 10 * 60 * 1000L && userPlaylists.value.isNotEmpty()) {
+            return
+        }
+        lastSyncTime = now
         viewModelScope.launch {
             syncRepository.syncAll()
         }
@@ -44,7 +50,7 @@ class YouViewModel @Inject constructor(
 
     fun refreshHistory(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastHistoryRefreshTime < 30_000L) {
+        if (!force && now - lastHistoryRefreshTime < 60_000L && watchHistory.value.isNotEmpty()) {
             return
         }
         lastHistoryRefreshTime = now
@@ -59,7 +65,8 @@ class YouViewModel @Inject constructor(
     suspend fun refreshSuspend() {
         val account = authRepository.account.first()
         if (account.isLoggedIn) {
-            syncRepository.syncAll()
+            sync(force = true)
+            refreshHistory(force = true)
         }
     }
 }

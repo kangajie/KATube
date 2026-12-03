@@ -3,6 +3,7 @@ package id.katube.data.extractor
 import id.katube.core.util.KATubeException
 import id.katube.data.model.ChannelItem
 import id.katube.data.model.PlaylistItem
+import id.katube.data.model.SearchResultsBundle
 import id.katube.data.model.StreamBundle
 import id.katube.data.model.VideoItem
 import kotlinx.coroutines.CoroutineDispatcher
@@ -12,6 +13,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.channel.ChannelInfo
+import org.schabi.newpipe.extractor.channel.ChannelInfoItem
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
@@ -24,6 +26,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import id.katube.core.util.CommentUtils
 import id.katube.core.util.TimeAgoUtils
+import org.json.JSONObject
+import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.stream.StreamType
 import java.io.IOException
 import javax.inject.Inject
@@ -40,15 +44,24 @@ class YouTubeRepositoryImpl @Inject constructor(
     companion object {
         private data class CachedChannel(val channel: ChannelItem, val timestamp: Long)
         private data class CachedFeed(val items: List<VideoItem>, val timestamp: Long)
+        private data class CachedUnifiedSearch(val bundle: SearchResultsBundle, val timestamp: Long)
         private val channelMemoryCache = java.util.concurrent.ConcurrentHashMap<String, CachedChannel>()
         private val trendingCache = java.util.concurrent.ConcurrentHashMap<String, CachedFeed>()
         private val searchCache = java.util.concurrent.ConcurrentHashMap<String, CachedFeed>()
+        private val unifiedSearchCache = java.util.concurrent.ConcurrentHashMap<String, CachedUnifiedSearch>()
         private const val CHANNEL_CACHE_TTL_MS = 10 * 60 * 1000L // 10 menit
         private const val FEED_CACHE_TTL_MS = 8 * 60 * 1000L // 8 menit
+
+        private data class ChannelPaginationState(
+            val videoTab: org.schabi.newpipe.extractor.linkhandler.ListLinkHandler,
+            var nextPage: org.schabi.newpipe.extractor.Page?,
+            var hasNext: Boolean,
+        )
+        private val channelPaginationMap = java.util.concurrent.ConcurrentHashMap<String, ChannelPaginationState>()
     }
 
-    override suspend fun getTrending(): Result<List<VideoItem>> = withContext(ioDispatcher) {
-        val cached = trendingCache["default"]
+    override suspend fun getTrending(forceRefresh: Boolean): Result<List<VideoItem>> = withContext(ioDispatcher) {
+        val cached = if (!forceRefresh) trendingCache["default"] else null
         if (cached != null && (System.currentTimeMillis() - cached.timestamp < FEED_CACHE_TTL_MS)) {
             return@withContext Result.success(cached.items)
         }
@@ -69,9 +82,72 @@ class YouTubeRepositoryImpl @Inject constructor(
         result
     }
 
-    override suspend fun search(query: String): Result<List<VideoItem>> = withContext(ioDispatcher) {
+    override suspend fun searchUnified(query: String, forceRefresh: Boolean): Result<SearchResultsBundle> = withContext(ioDispatcher) {
         val cleanQuery = query.trim().lowercase()
-        val cached = searchCache[cleanQuery]
+        val cached = if (!forceRefresh) unifiedSearchCache[cleanQuery] else null
+        if (cached != null && (System.currentTimeMillis() - cached.timestamp < FEED_CACHE_TTL_MS)) {
+            return@withContext Result.success(cached.bundle)
+        }
+        val result = safeExtract {
+            coroutineScope {
+                val allDeferred = async {
+                    val searchExtractor = youTubeService.getSearchExtractor(query)
+                    searchExtractor.fetchPage()
+                    searchExtractor.initialPage.items.orEmpty()
+                }
+                val channelsDeferred = async {
+                    try {
+                        val channelExtractor = youTubeService.getSearchExtractor(query, listOf("channels"), "")
+                        channelExtractor.fetchPage()
+                        channelExtractor.initialPage.items.orEmpty()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+
+                val allItems = allDeferred.await()
+                val dedicatedChannelItems = channelsDeferred.await()
+
+                val mixedChannels = allItems
+                    .filterIsInstance<ChannelInfoItem>()
+                    .map { it.toChannelItem() }
+                val extraChannels = dedicatedChannelItems
+                    .filterIsInstance<ChannelInfoItem>()
+                    .map { it.toChannelItem() }
+
+                val mergedChannels = (mixedChannels + extraChannels)
+                    .filter { it.name.isNotBlank() && (it.url.isNotBlank() || it.id.isNotBlank()) }
+                    .distinctBy { channel ->
+                        channel.id.lowercase().ifBlank { channel.url.lowercase() }
+                    }
+                    .take(15)
+
+                val videos = allItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .map { it.toVideoItem() }
+                    .filter { it.id.isNotBlank() }
+
+                SearchResultsBundle(
+                    channels = mergedChannels,
+                    videos = videos,
+                )
+            }
+        }
+        result.onSuccess { bundle ->
+            if (bundle.channels.isNotEmpty() || bundle.videos.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                unifiedSearchCache[cleanQuery] = CachedUnifiedSearch(bundle, now)
+                if (bundle.videos.isNotEmpty()) {
+                    searchCache[cleanQuery] = CachedFeed(bundle.videos, now)
+                }
+            }
+        }
+        result
+    }
+
+    override suspend fun search(query: String, forceRefresh: Boolean): Result<List<VideoItem>> = withContext(ioDispatcher) {
+        val cleanQuery = query.trim().lowercase()
+        val cached = if (!forceRefresh) searchCache[cleanQuery] else null
         if (cached != null && (System.currentTimeMillis() - cached.timestamp < FEED_CACHE_TTL_MS)) {
             return@withContext Result.success(cached.items)
         }
@@ -149,8 +225,105 @@ class YouTubeRepositoryImpl @Inject constructor(
                 "https://www.youtube.com/watch?v=$targetId"
             }
 
-            val info = StreamInfo.getInfo(youTubeService, fullUrl)
-            StreamSelector.select(info, maxHeight, context)
+            val cleanVideoId = if (targetId.length == 11) targetId else ""
+            coroutineScope {
+                val vrSubtitlesDeferred = if (cleanVideoId.isNotEmpty()) {
+                    async { fetchAndroidVrSubtitles(cleanVideoId) }
+                } else {
+                    null
+                }
+                val info = StreamInfo.getInfo(youTubeService, fullUrl)
+                val initialBundle = StreamSelector.select(info, maxHeight, context)
+                val needsCleanSubtitles = initialBundle.availableSubtitles.isEmpty() ||
+                    initialBundle.availableSubtitles.any {
+                        it.url.contains("exp=xpe", ignoreCase = true) ||
+                            (it.url.contains("api/timedtext", ignoreCase = true) &&
+                                !it.url.contains("pot=", ignoreCase = true) &&
+                                !it.url.contains("c=ANDROID", ignoreCase = true))
+                    }
+                if (needsCleanSubtitles && vrSubtitlesDeferred != null) {
+                    val vrSubtitles = try {
+                        kotlinx.coroutines.withTimeoutOrNull(1200L) { vrSubtitlesDeferred.await() }.orEmpty()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    if (vrSubtitles.isNotEmpty()) {
+                        initialBundle.copy(availableSubtitles = vrSubtitles)
+                    } else {
+                        initialBundle
+                    }
+                } else {
+                    vrSubtitlesDeferred?.cancel()
+                    initialBundle
+                }
+            }
+        }
+    }
+
+    private fun fetchAndroidVrSubtitles(videoId: String): List<id.katube.data.model.SubtitleItem> {
+        return try {
+            val downloader = NewPipe.getDownloader() ?: return emptyList()
+            val payload = JSONObject().apply {
+                put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject().apply {
+                            put("clientName", "ANDROID_VR")
+                            put("clientVersion", "1.56.21")
+                            put("hl", "id")
+                            put("gl", "ID")
+                        }
+                    )
+                )
+                put("videoId", videoId)
+            }
+            val headers = mapOf(
+                "User-Agent" to listOf("com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip")
+            )
+            val response = downloader.postWithContentTypeJson(
+                "https://www.youtube.com/youtubei/v1/player?key=${id.katube.data.sync.YouTubeSyncRepository.INNERTUBE_KEY}&prettyPrint=false",
+                headers,
+                payload.toString().toByteArray(Charsets.UTF_8)
+            )
+            if (response.responseCode() !in 200..299) return emptyList()
+            val root = JSONObject(response.responseBody().orEmpty().ifEmpty { "{}" })
+            val tracks = root.optJSONObject("captions")
+                ?.optJSONObject("playerCaptionsTracklistRenderer")
+                ?.optJSONArray("captionTracks") ?: return emptyList()
+
+            val list = mutableListOf<id.katube.data.model.SubtitleItem>()
+            for (i in 0 until tracks.length()) {
+                val track = tracks.optJSONObject(i) ?: continue
+                val rawUrl = track.optString("baseUrl")
+                if (rawUrl.isBlank()) continue
+                val langCode = StreamSelector.normalizeSubtitleLangCode(track.optString("languageCode"))
+                if (langCode.isBlank()) continue
+                val kind = track.optString("kind")
+                val isAuto = kind.equals("asr", ignoreCase = true)
+                val nameObj = track.optJSONObject("name")
+                val rawName = nameObj?.optString("simpleText").orEmpty().ifBlank {
+                    val runs = nameObj?.optJSONArray("runs")
+                    (0 until (runs?.length() ?: 0)).joinToString("") { idx ->
+                        runs?.optJSONObject(idx)?.optString("text").orEmpty()
+                    }
+                }
+                val cleanName = StreamSelector.cleanSubtitleLanguageName(langCode, rawName)
+                list.add(
+                    id.katube.data.model.SubtitleItem(
+                        url = StreamSelector.formatCleanTtmlUrl(rawUrl),
+                        languageCode = langCode,
+                        languageName = cleanName,
+                        isAutoGenerated = isAuto,
+                        format = "ttml",
+                    )
+                )
+            }
+            StreamSelector.appendTranslatedSubtitlesIfNeeded(
+                list.distinctBy { "${it.languageCode}_${it.isAutoGenerated}" }
+            )
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
@@ -215,7 +388,7 @@ class YouTubeRepositoryImpl @Inject constructor(
                 }
             }
 
-            val (videos, playlists) = coroutineScope {
+            val (videos, liveVideos, playlists) = coroutineScope {
                 val videosDeferred = async {
                     val videoTab = info.tabs.firstOrNull { tab ->
                         tab.contentFilters.contains(ChannelTabs.VIDEOS) == true || tab.url.contains("/videos")
@@ -252,7 +425,33 @@ class YouTubeRepositoryImpl @Inject constructor(
                                     break
                                 }
                             }
+
+                            val pState = ChannelPaginationState(videoTab, nextPage, hasNext)
+                            channelPaginationMap[cacheKey] = pState
+                            channelPaginationMap[clean] = pState
+                            channelPaginationMap[channelId] = pState
+
                             allVideos
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
+                    }
+                }
+
+                val liveStreamsDeferred = async {
+                    val liveTab = info.tabs.firstOrNull { tab ->
+                        tab.contentFilters.contains(ChannelTabs.LIVESTREAMS) == true || tab.url.contains("/streams")
+                    }
+                    if (liveTab != null) {
+                        try {
+                            val tabInfo = ChannelTabInfo.getInfo(youTubeService, liveTab)
+                            tabInfo.relatedItems
+                                ?.filterIsInstance<StreamInfoItem>()
+                                ?.map { it.toVideoItem() }
+                                ?.filter { it.isLive }
+                                .orEmpty()
                         } catch (_: Exception) {
                             emptyList()
                         }
@@ -300,17 +499,21 @@ class YouTubeRepositoryImpl @Inject constructor(
                     }
                 }
 
-                Pair(videosDeferred.await(), playlistsDeferred.await())
+                Triple(videosDeferred.await(), liveStreamsDeferred.await(), playlistsDeferred.await())
             }
 
-            // Pastikan setiap video di tab Video menyertakan avatar asli channel agar tidak jatuh ke inisial huruf
-            val finalVideos = videos.map { vid ->
-                val finalAvatar = vid.uploaderAvatarUrl?.takeIf { it.isNotBlank() } ?: cleanAvatar
-                vid.copy(
-                    uploaderAvatarUrl = finalAvatar,
-                    uploaderName = vid.uploaderName.ifEmpty { info.name.orEmpty() }
-                )
-            }
+            // Pastikan setiap video menyertakan avatar channel & urutkan Live + Video Terbaru
+            val finalVideos = id.katube.ui.search.SearchResultRanker.sortVideosNewestFirst(
+                (liveVideos + videos)
+                    .distinctBy { it.id }
+                    .map { vid ->
+                        val finalAvatar = vid.uploaderAvatarUrl?.takeIf { it.isNotBlank() } ?: cleanAvatar
+                        vid.copy(
+                            uploaderAvatarUrl = finalAvatar,
+                            uploaderName = vid.uploaderName.ifEmpty { info.name.orEmpty() }
+                        )
+                    }
+            )
 
             val channelResult = ChannelItem(
                 id = channelId,
@@ -331,6 +534,74 @@ class YouTubeRepositoryImpl @Inject constructor(
             channelMemoryCache[channelId] = CachedChannel(channelResult, now)
 
             channelResult
+        }
+    }
+
+    override suspend fun getMoreChannelVideos(channelIdOrUrl: String): Result<List<VideoItem>> = withContext(ioDispatcher) {
+        safeExtract {
+            val cacheKey = channelIdOrUrl.trim()
+            val decoded = try {
+                java.net.URLDecoder.decode(channelIdOrUrl.trim(), "UTF-8")
+            } catch (_: Exception) {
+                channelIdOrUrl.trim()
+            }
+            val clean = decoded.trim().trimEnd('/')
+
+            var state = channelPaginationMap[clean]
+                ?: channelPaginationMap[cacheKey]
+                ?: channelPaginationMap.entries.firstOrNull { it.key.contains(clean) || clean.contains(it.key) }?.value
+
+            if (state == null) {
+                val fullUrl = when {
+                    clean.startsWith("http://") || clean.startsWith("https://") -> clean
+                    clean.startsWith("@") -> "https://www.youtube.com/$clean"
+                    clean.startsWith("UC") -> "https://www.youtube.com/channel/$clean"
+                    clean.contains("youtube.com/channel/") -> "https://www.youtube.com/channel/${clean.substringAfter("youtube.com/channel/")}"
+                    clean.contains("youtube.com/@") -> "https://www.youtube.com/@${clean.substringAfter("youtube.com/@")}"
+                    clean.contains("/channel/") -> "https://www.youtube.com/channel/${clean.substringAfter("/channel/")}"
+                    clean.contains("/@") -> "https://www.youtube.com/@${clean.substringAfter("/@")}"
+                    clean.startsWith("/") -> "https://www.youtube.com$clean"
+                    else -> "https://www.youtube.com/channel/$clean"
+                }
+                val info = ChannelInfo.getInfo(youTubeService, fullUrl)
+                val videoTab = info.tabs.firstOrNull { tab ->
+                    tab.contentFilters.contains(ChannelTabs.VIDEOS) == true || tab.url.contains("/videos")
+                } ?: info.tabs.firstOrNull() ?: return@safeExtract emptyList<VideoItem>()
+
+                val tabInfo = ChannelTabInfo.getInfo(youTubeService, videoTab)
+                state = ChannelPaginationState(videoTab, if (tabInfo.hasNextPage()) tabInfo.nextPage else null, tabInfo.hasNextPage())
+                channelPaginationMap[clean] = state
+                channelPaginationMap[cacheKey] = state
+            }
+
+            if (!state.hasNext || state.nextPage == null) {
+                return@safeExtract emptyList<VideoItem>()
+            }
+
+            val currentNext = state.nextPage ?: return@safeExtract emptyList<VideoItem>()
+            val more = ChannelTabInfo.getMoreItems(youTubeService, state.videoTab, currentNext)
+            val moreVideos = more.items
+                ?.filterIsInstance<StreamInfoItem>()
+                ?.map { it.toVideoItem() }
+                .orEmpty()
+
+            state.hasNext = more.hasNextPage()
+            state.nextPage = if (more.hasNextPage()) more.nextPage else null
+
+            // Perbarui cache jika ada
+            val cached = channelMemoryCache[clean] ?: channelMemoryCache[cacheKey]
+            if (cached != null && moreVideos.isNotEmpty()) {
+                val existingIds = cached.channel.videos.map { it.id }.toSet()
+                val distinctNew = moreVideos.filterNot { existingIds.contains(it.id) }
+                if (distinctNew.isNotEmpty()) {
+                    val updatedChannel = cached.channel.copy(videos = cached.channel.videos + distinctNew)
+                    val now = System.currentTimeMillis()
+                    channelMemoryCache[clean] = CachedChannel(updatedChannel, now)
+                    channelMemoryCache[cacheKey] = CachedChannel(updatedChannel, now)
+                }
+            }
+
+            moreVideos
         }
     }
 
@@ -414,7 +685,12 @@ class YouTubeRepositoryImpl @Inject constructor(
         } else {
             safeUrl.substringAfterLast("/")
         }
-        val isLiveStream = streamType == StreamType.LIVE_STREAM
+        val isLiveStream = streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM
+        val isShortItem = try {
+            isShortFormContent || safeUrl.contains("/shorts/", ignoreCase = true)
+        } catch (_: Exception) {
+            safeUrl.contains("/shorts/", ignoreCase = true)
+        }
         return VideoItem(
             id = videoId,
             url = safeUrl,
@@ -424,12 +700,34 @@ class YouTubeRepositoryImpl @Inject constructor(
             uploaderUrl = uploaderUrl,
             durationSeconds = if (isLiveStream) 0L else duration,
             isLive = isLiveStream,
-            rawDurationText = if (isLiveStream) "LIVE" else null,
+            rawDurationText = if (isLiveStream) "LIVE" else if (isShortItem && duration <= 0L) "Short" else null,
+            isShort = isShortItem,
             viewCount = viewCount,
             uploadDateText = TimeAgoUtils.format(uploadDate, textualUploadDate),
             thumbnailUrl = thumbnails?.lastOrNull()?.url
                 ?: thumbnails?.firstOrNull()?.url
                 ?: if (videoId.isNotEmpty()) "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" else null,
+        )
+    }
+
+    private fun ChannelInfoItem.toChannelItem(): ChannelItem {
+        val rawUrl = url.orEmpty().trim()
+        val channelId = when {
+            rawUrl.contains("/channel/") -> rawUrl.substringAfter("/channel/").substringBefore("?").substringBefore("/")
+            rawUrl.contains("/@") -> "@" + rawUrl.substringAfter("/@").substringBefore("?").substringBefore("/")
+            else -> rawUrl.substringAfterLast("/").substringBefore("?")
+        }.ifEmpty { name.orEmpty() }
+        val rawAvatar = thumbnails?.lastOrNull()?.url ?: thumbnails?.firstOrNull()?.url
+        val cleanAvatar = CommentUtils.sanitizeImageUrl(rawAvatar)
+        return ChannelItem(
+            id = channelId,
+            url = rawUrl.ifEmpty { "https://www.youtube.com/channel/$channelId" },
+            name = name.orEmpty(),
+            avatarUrl = cleanAvatar,
+            subscriberCount = subscriberCount,
+            description = description?.takeIf { it.isNotBlank() },
+            isVerified = isVerified,
+            streamCount = streamCount,
         )
     }
 }

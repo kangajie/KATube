@@ -1,6 +1,9 @@
 package id.katube
 
 import android.app.PictureInPictureParams
+import android.widget.Toast
+import id.katube.core.util.clampPipAspectRatio
+import id.katube.core.util.supportsPictureInPicture
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -137,10 +140,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
-        val isOpenWatch = intent.getBooleanExtra("open_watch_screen", false)
+        val isOpenWatch = intent.getBooleanExtra("open_watch_screen", false) || intent.data?.scheme == "katube"
         val directVideoId = intent.getStringExtra(RecommendationNotificationManager.EXTRA_VIDEO_ID)
+            ?: intent.getStringExtra("open_video_id")
             ?: intent.data?.getQueryParameter("v")
-            ?: intent.data?.lastPathSegment
+            ?: intent.data?.lastPathSegment?.takeIf { !it.equals("watch", ignoreCase = true) && !it.equals("current", ignoreCase = true) }
 
         // Bersihkan intent agar tidak terpanggil ulang saat pengguna kembali masuk ke aplikasi
         setIntent(Intent(this, MainActivity::class.java))
@@ -149,14 +153,14 @@ class MainActivity : ComponentActivity() {
             // Ketika mengklik notifikasi pemutar, SELALU buka video yang sedang aktif diputar saat ini juga!
             val currentlyPlayingId = mainViewModel.playerController.currentStreamBundle.value?.videoId
                 ?: mainViewModel.playerController.player?.currentMediaItem?.mediaId
-                ?: intent?.getStringExtra("open_video_id")
+                ?: directVideoId
 
-            if (!currentlyPlayingId.isNullOrBlank() && !currentlyPlayingId.equals("watch", ignoreCase = true)) {
+            if (!currentlyPlayingId.isNullOrBlank() && !currentlyPlayingId.equals("watch", ignoreCase = true) && !currentlyPlayingId.equals("current", ignoreCase = true)) {
                 mainViewModel.triggerNavigateToVideo(currentlyPlayingId)
             } else {
                 mainViewModel.triggerNavigateToWatch()
             }
-        } else if (!directVideoId.isNullOrBlank() && !directVideoId.equals("watch", ignoreCase = true)) {
+        } else if (!directVideoId.isNullOrBlank() && !directVideoId.equals("watch", ignoreCase = true) && !directVideoId.equals("current", ignoreCase = true)) {
             mainViewModel.triggerNavigateToVideo(directVideoId)
         }
     }
@@ -164,6 +168,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         mainViewModel.playerController.setAppForegroundState(inForeground = true, inPip = false)
+        mainViewModel.refreshHistoryOnAppResume()
     }
 
     override fun onStop() {
@@ -186,11 +191,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shouldAllowBackgroundPlay(): Boolean {
-        val mode = runCatching {
-            kotlinx.coroutines.runBlocking {
-                mainViewModel.preferencesRepository.backgroundPlayMode.first()
-            }
-        }.getOrDefault("Selalu aktif")
+        val mode = mainViewModel.backgroundPlayMode.value
 
         return when (mode) {
             "Nonaktif" -> false
@@ -233,19 +234,29 @@ class MainActivity : ComponentActivity() {
     }
 
     fun enterPipMode() {
+        if (!supportsPictureInPicture()) {
+            Toast.makeText(
+                this,
+                "Mode Popup (Picture-in-Picture) tidak didukung di perangkat ini",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val hasPip = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)
-            if (hasPip) {
-                try {
-                    val paramsBuilder = PictureInPictureParams.Builder()
-                        .setAspectRatio(Rational(16, 9))
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        paramsBuilder.setAutoEnterEnabled(true)
-                    }
-                    enterPictureInPictureMode(paramsBuilder.build())
-                } catch (e: Exception) {
-                    // Penanganan aman untuk perangkat spesifikasi rendah atau ROM tanpa dukungan PiP aktif
+            try {
+                val (w, h) = clampPipAspectRatio(16, 9)
+                val paramsBuilder = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(w, h))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    paramsBuilder.setAutoEnterEnabled(true)
                 }
+                enterPictureInPictureMode(paramsBuilder.build())
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Gagal membuka mode Popup di perangkat ini",
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
         }
     }

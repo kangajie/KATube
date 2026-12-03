@@ -5,8 +5,12 @@ import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,11 +19,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,8 +41,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,12 +51,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import id.katube.core.util.safeStartActivity
 import id.katube.ui.theme.Gold
 
 enum class ThemeMode {
@@ -105,6 +113,8 @@ fun SettingsScreen(
     val videoFormat by viewModel.videoFormat.collectAsState()
     val audioFormat by viewModel.audioFormat.collectAsState()
     val subtitleMode by viewModel.subtitleMode.collectAsState()
+    val subtitleTextSize by viewModel.subtitleTextSize.collectAsState()
+    val subtitleStyleMode by viewModel.subtitleStyleMode.collectAsState()
     val backgroundPlayMode by viewModel.backgroundPlayMode.collectAsState()
     val seekDuration by viewModel.seekDuration.collectAsState()
     val autoplayNext by viewModel.autoplayNext.collectAsState()
@@ -230,19 +240,31 @@ fun SettingsScreen(
 
                     SettingsSectionHeader("KUALITAS & FORMAT VIDEO")
 
+                    val qualityDropdownOptions = remember {
+                        listOf("0" to "Otomatis (Sesuai koneksi)") + STANDARD_QUALITY_OPTIONS.map { (h, label) -> "$h" to label }
+                    }
+                    val popupQualityOptions = remember {
+                        listOf("0" to "Otomatis") + STANDARD_QUALITY_OPTIONS.map { (h, label) -> "$h" to label }
+                    }
+                    val cellularQualityOptions = remember {
+                        listOf("0" to "Tanpa batasan (No limit)") + STANDARD_QUALITY_OPTIONS.map { (h, _) ->
+                            val suffix = when (h) {
+                                4320 -> " (8K)"
+                                2160 -> " (4K)"
+                                1440 -> " (2K)"
+                                360 -> " (Hemat kuota)"
+                                144 -> " (Paling hemat)"
+                                else -> ""
+                            }
+                            "$h" to "Maksimal ${h}p$suffix"
+                        }
+                    }
+
                     SettingsDropdownRow(
                         title = "Kualitas default video",
                         value = if (defaultQuality == 0) "Otomatis" else "${defaultQuality}p",
-                        subtitle = "Resolusi default saat pertama kali memutar video",
-                        options = listOf(
-                            "0" to "Otomatis (Sesuai koneksi)",
-                            "1080" to "1080p (FHD tajam)",
-                            "720" to "720p (HD jernih)",
-                            "480" to "480p (Standar lancar)",
-                            "360" to "360p (Hemat data)",
-                            "240" to "240p",
-                            "144" to "144p (Sangat hemat)",
-                        ),
+                        subtitle = "Resolusi default saat pertama kali memutar video (144p - 4320p)",
+                        options = qualityDropdownOptions,
                         onSelected = { key ->
                             viewModel.setDefaultQuality(key.toIntOrNull() ?: 0)
                             Toast.makeText(context, "Kualitas default disimpan", Toast.LENGTH_SHORT).show()
@@ -253,14 +275,7 @@ fun SettingsScreen(
                         title = "Kualitas mode popup (PiP)",
                         value = if (popupQuality == 0) "Otomatis" else "${popupQuality}p",
                         subtitle = "Resolusi saat video diputar di jendela mengambang kecil",
-                        options = listOf(
-                            "0" to "Otomatis",
-                            "720" to "720p (HD)",
-                            "480" to "480p",
-                            "360" to "360p",
-                            "240" to "240p",
-                            "144" to "144p (Sangat hemat)",
-                        ),
+                        options = popupQualityOptions,
                         onSelected = { key ->
                             viewModel.setPopupQuality(key.toIntOrNull() ?: 0)
                             Toast.makeText(context, "Kualitas popup disimpan", Toast.LENGTH_SHORT).show()
@@ -274,14 +289,7 @@ fun SettingsScreen(
                             else -> "Maksimal ${cellularMaxQuality}p"
                         },
                         subtitle = "Mencegah kuota internet seluler cepat terkuras",
-                        options = listOf(
-                            "0" to "Tanpa batasan (No limit)",
-                            "720" to "Maksimal 720p",
-                            "480" to "Maksimal 480p",
-                            "360" to "Maksimal 360p (Hemat kuota)",
-                            "240" to "Maksimal 240p",
-                            "144" to "Maksimal 144p (Paling hemat)",
-                        ),
+                        options = cellularQualityOptions,
                         onSelected = { key ->
                             viewModel.setCellularMaxQuality(key.toIntOrNull() ?: 0)
                             Toast.makeText(context, "Batasan seluler diatur", Toast.LENGTH_SHORT).show()
@@ -317,14 +325,46 @@ fun SettingsScreen(
                     SettingsDropdownRow(
                         title = "Teks & Subtitle",
                         value = subtitleMode,
-                        subtitle = "Menampilkan subtitle bahasa otomatis jika tersedia",
+                        subtitle = "Pilih bahasa subtitle default atau nonaktifkan secara standar",
                         options = listOf(
-                            "Otomatis" to "Otomatis (Bahasa Indonesia jika ada)",
-                            "Selalu aktif" to "Selalu aktif",
-                            "Nonaktif" to "Nonaktif",
+                            "Otomatis" to "Otomatis (Indonesia / Inggris / Asli)",
+                            "Bahasa Indonesia" to "Bahasa Indonesia (Asli / Terjemahan)",
+                            "English" to "English (Original / Translation)",
+                            "Bahasa Asli" to "Bahasa Asli Video",
+                            "Nonaktif" to "Nonaktif (Mati secara default)",
                         ),
                         onSelected = { key ->
                             viewModel.setSubtitleMode(key)
+                        }
+                    )
+
+                    SettingsDropdownRow(
+                        title = "Ukuran teks subtitle",
+                        value = subtitleTextSize,
+                        subtitle = "Sesuaikan besar huruf subtitle di pemutar video",
+                        options = listOf(
+                            "Kecil" to "Kecil",
+                            "Normal" to "Normal (Standar)",
+                            "Besar" to "Besar",
+                            "Sangat Besar" to "Sangat Besar",
+                        ),
+                        onSelected = { key ->
+                            viewModel.setSubtitleTextSize(key)
+                        }
+                    )
+
+                    SettingsDropdownRow(
+                        title = "Gaya tampilan subtitle",
+                        value = subtitleStyleMode,
+                        subtitle = "Atur warna teks dan kotak latar belakang subtitle",
+                        options = listOf(
+                            "Gelap" to "Kotak Gelap (Standar)",
+                            "Transparan" to "Transparan (Outline tegas)",
+                            "Pekat" to "Kotak Hitam Pekat",
+                            "Kuning" to "Teks Kuning Klasik",
+                        ),
+                        onSelected = { key ->
+                            viewModel.setSubtitleStyleMode(key)
                         }
                     )
 
@@ -407,22 +447,37 @@ fun SettingsScreen(
 
                     SettingsSectionHeader("KOMPATIBILITAS & DAYA TAHAN LATAR")
 
+                    val powerMgr = remember(context) {
+                        context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                    }
+                    var isBatteryUnrestricted by remember {
+                        mutableStateOf(powerMgr?.isIgnoringBatteryOptimizations(context.packageName) == true)
+                    }
+                    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+                    DisposableEffect(lifecycleOwner) {
+                        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                                isBatteryUnrestricted = powerMgr?.isIgnoringBatteryOptimizations(context.packageName) == true
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                    }
+
                     SettingsActionRow(
-                        title = "Optimasi baterai sistem",
-                        subtitle = "Buka pengaturan baterai perangkat untuk mematikan pembatasan pemutaran latar belakang (Xiaomi/Samsung/Oppo/Vivo)",
+                        title = "Kunci di RAM & Abaikan Optimasi Baterai",
+                        subtitle = if (isBatteryUnrestricted) {
+                            "Status: Aktif (Tidak Dibatasi) — Aplikasi & notifikasi pemutaran aman tidak dibunuh sistem"
+                        } else {
+                            "Status: Dibatasi sistem — Ketuk untuk mengatur baterai ke 'Tidak dibatasi' agar pemutaran & notifikasi tidak hilang di latar"
+                        },
                         onClick = {
-                            try {
-                                val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                try {
-                                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                    }
-                                    context.startActivity(intent)
-                                } catch (e2: Exception) {
-                                    Toast.makeText(context, "Buka Pengaturan HP -> Aplikasi -> KATube -> Baterai", Toast.LENGTH_LONG).show()
-                                }
+                            val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            if (!context.safeStartActivity(batteryIntent) && !context.safeStartActivity(detailsIntent)) {
+                                Toast.makeText(context, "Buka Pengaturan HP -> Aplikasi -> KATube -> Baterai", Toast.LENGTH_LONG).show()
                             }
                         }
                     )
@@ -739,8 +794,8 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .clickable(role = Role.Switch) { onCheckedChange(!checked) }
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -765,18 +820,74 @@ private fun SettingsToggleRow(
                 )
             }
         }
-        Switch(
+        CompactSettingsToggle(
             checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = MaterialTheme.colorScheme.background,
-                checkedTrackColor = Gold,
-                uncheckedThumbColor = MaterialTheme.colorScheme.background,
-                uncheckedTrackColor = MaterialTheme.colorScheme.outline,
-            ),
+            onToggle = { onCheckedChange(!checked) },
         )
     }
 }
+
+/**
+ * Sakelar toggle ringkas dan proporsional untuk daftar Pengaturan (40x22 dp)
+ * sebagai pengganti Material3 Switch standar (52x32 dp).
+ */
+@Composable
+private fun CompactSettingsToggle(
+    checked: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 21.dp else 3.dp,
+        animationSpec = tween(durationMillis = 180),
+        label = "settingsToggleOffset",
+    )
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) Gold else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+        animationSpec = tween(durationMillis = 180),
+        label = "settingsToggleTrack",
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) Color(0xFF141414) else Color.White,
+        animationSpec = tween(durationMillis = 180),
+        label = "settingsToggleThumb",
+    )
+
+    Box(
+        modifier = modifier
+            .width(40.dp)
+            .height(22.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(trackColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Switch,
+                onClick = onToggle,
+            ),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(thumbColor),
+        )
+    }
+}
+
+private val STANDARD_QUALITY_OPTIONS: List<Pair<Int, String>> = listOf(
+    4320 to "4320p (8K Ultra HD)",
+    2160 to "2160p (4K Ultra HD)",
+    1440 to "1440p (2K QHD)",
+    1080 to "1080p (Full HD)",
+    720 to "720p (HD jernih)",
+    480 to "480p (Standar lancar)",
+    360 to "360p (Hemat data)",
+    240 to "240p",
+    144 to "144p (Sangat hemat)",
+)
 
 @Composable
 private fun SettingsActionRow(

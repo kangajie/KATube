@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +93,8 @@ fun ChannelScreen(
     val isSubscribed by viewModel.isSubscribed.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val isSearchActive by viewModel.isSearchActive.collectAsState()
+    val hasMoreVideos by viewModel.hasMoreVideos.collectAsState()
+    val isLoadingMore by viewModel.isLoadingMore.collectAsState()
 
     val configuration = LocalConfiguration.current
     val screenWidthDp = configuration.screenWidthDp
@@ -152,6 +157,9 @@ fun ChannelScreen(
                     },
                     onPlaylistClick = onPlaylistClick,
                     onRemoveVideo = { viewModel.removeVideo(it) },
+                    hasMoreVideos = hasMoreVideos,
+                    isLoadingMore = isLoadingMore,
+                    onLoadMore = { viewModel.loadMoreVideos() },
                     mainViewModel = mainViewModel,
                 )
             }
@@ -173,35 +181,61 @@ private fun ChannelContent(
     onVideoClick: (VideoItem) -> Unit,
     onPlaylistClick: (String) -> Unit,
     onRemoveVideo: (String) -> Unit = {},
+    hasMoreVideos: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
     mainViewModel: MainViewModel,
 ) {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Video", "Playlist", "Tentang")
 
-    // Filter daftar video berdasarkan query pencarian channel
+    // Filter daftar video secara dinamis (multi-token search)
     val displayVideos = remember(channel.videos, searchQuery) {
         if (searchQuery.isBlank()) {
             channel.videos
         } else {
-            channel.videos.filter {
-                it.title.contains(searchQuery, ignoreCase = true)
+            val tokens = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            channel.videos.filter { video ->
+                val title = video.title.lowercase()
+                val uploader = video.uploaderName.lowercase()
+                tokens.all { token -> title.contains(token) || uploader.contains(token) }
             }
         }
     }
 
-    // Filter daftar playlist berdasarkan query pencarian channel
+    // Filter daftar playlist secara dinamis
     val displayPlaylists = remember(channel.playlists, searchQuery) {
         if (searchQuery.isBlank()) {
             channel.playlists
         } else {
-            channel.playlists.filter {
-                it.name.contains(searchQuery, ignoreCase = true)
+            val tokens = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            channel.playlists.filter { playlist ->
+                val name = playlist.name.lowercase()
+                tokens.all { token -> name.contains(token) }
             }
         }
     }
 
+    val gridState = rememberLazyGridState()
+
+    // Deteksi scroll mendekati dasar untuk memicu pemuatan bertahap (infinite scroll)
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val totalItems = gridState.layoutInfo.totalItemsCount
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            totalItems > 0 && lastVisible >= totalItems - 6
+        }
+    }
+
+    LaunchedEffect(shouldLoadMore, hasMoreVideos, isLoadingMore) {
+        if (shouldLoadMore && hasMoreVideos && !isLoadingMore && selectedTab == 0) {
+            onLoadMore()
+        }
+    }
+
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Fixed(gridColumns),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 32.dp),
@@ -443,18 +477,20 @@ private fun ChannelContent(
         when (selectedTab) {
             0 -> {
                 // TAB 0: VIDEO
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    val countText = if (searchQuery.isNotBlank()) {
-                        "Ditemukan ${displayVideos.size} video untuk \"$searchQuery\""
-                    } else {
-                        "${channel.videos.size} video dimuat"
+                if (searchQuery.isNotBlank()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        val countText = if (isLoadingMore) {
+                            "Ditemukan ${displayVideos.size} video untuk \"$searchQuery\" (memuat lebih banyak...)"
+                        } else {
+                            "Ditemukan ${displayVideos.size} video untuk \"$searchQuery\""
+                        }
+                        Text(
+                            text = countText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
                     }
-                    Text(
-                        text = countText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
                 }
 
                 if (displayVideos.isEmpty()) {
@@ -524,22 +560,36 @@ private fun ChannelContent(
                         )
                     }
                 }
+
+                if (isLoadingMore) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = Gold,
+                                modifier = Modifier.size(24.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    }
+                }
             }
 
             1 -> {
                 // TAB 1: PLAYLIST
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    val countText = if (searchQuery.isNotBlank()) {
-                        "Ditemukan ${displayPlaylists.size} playlist untuk \"$searchQuery\""
-                    } else {
-                        "${channel.playlists.size} playlist dimuat"
+                if (searchQuery.isNotBlank()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            text = "Ditemukan ${displayPlaylists.size} playlist untuk \"$searchQuery\"",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
                     }
-                    Text(
-                        text = countText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
                 }
 
                 if (displayPlaylists.isEmpty()) {

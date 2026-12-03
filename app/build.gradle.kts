@@ -1,3 +1,12 @@
+import com.android.build.api.instrumentation.AsmClassVisitorFactory
+import com.android.build.api.instrumentation.ClassContext
+import com.android.build.api.instrumentation.ClassData
+import com.android.build.api.instrumentation.InstrumentationParameters
+import com.android.build.api.instrumentation.InstrumentationScope
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -13,8 +22,8 @@ android {
         applicationId = "id.katube"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 5
+        versionName = "1.0.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -54,7 +63,7 @@ android {
 
     // Di Kotlin 1.9.x, compose compiler versi dikontrol di sini
     composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.8"
+        kotlinCompilerExtensionVersion = "1.5.15"
     }
 
     packaging {
@@ -69,6 +78,93 @@ android {
             excludes += "org/mozilla/javascript/resources/Messages_zh_CN.properties"
             excludes += "org/mozilla/javascript/resources/Messages_fr.properties"
         }
+    }
+}
+
+abstract class JdkApi26CompatVisitorFactory :
+    AsmClassVisitorFactory<InstrumentationParameters.None> {
+
+    override fun createClassVisitor(
+        classContext: ClassContext,
+        nextClassVisitor: ClassVisitor,
+    ): ClassVisitor {
+        val api = instrumentationContext.apiVersion.get()
+        return object : ClassVisitor(api, nextClassVisitor) {
+            override fun visitMethod(
+                access: Int,
+                name: String?,
+                descriptor: String?,
+                signature: String?,
+                exceptions: Array<out String>?,
+            ): MethodVisitor? {
+                val mv = super.visitMethod(access, name, descriptor, signature, exceptions) ?: return null
+                return object : MethodVisitor(api, mv) {
+                    override fun visitMethodInsn(
+                        opcode: Int,
+                        owner: String?,
+                        methodName: String?,
+                        methodDesc: String?,
+                        isInterface: Boolean,
+                    ) {
+                        if (opcode == Opcodes.INVOKESTATIC &&
+                            owner == "java/net/URLEncoder" &&
+                            methodName == "encode" &&
+                            methodDesc == "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;"
+                        ) {
+                            super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "id/katube/core/util/JdkBackportCompat",
+                                "urlEncode",
+                                methodDesc,
+                                false,
+                            )
+                            return
+                        }
+                        if (opcode == Opcodes.INVOKESTATIC &&
+                            owner == "java/net/URLDecoder" &&
+                            methodName == "decode" &&
+                            methodDesc == "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;"
+                        ) {
+                            super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "id/katube/core/util/JdkBackportCompat",
+                                "urlDecode",
+                                methodDesc,
+                                false,
+                            )
+                            return
+                        }
+                        if (opcode == Opcodes.INVOKEVIRTUAL &&
+                            owner == "java/math/BigInteger" &&
+                            methodName == "intValueExact" &&
+                            methodDesc == "()I"
+                        ) {
+                            super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "id/katube/core/util/JdkBackportCompat",
+                                "bigIntegerIntValueExact",
+                                "(Ljava/math/BigInteger;)I",
+                                false,
+                            )
+                            return
+                        }
+                        super.visitMethodInsn(opcode, owner, methodName, methodDesc, isInterface)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun isInstrumentable(classData: ClassData): Boolean =
+        classData.className != "id.katube.core.util.JdkBackportCompat"
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.instrumentation.transformClassesWith(
+            JdkApi26CompatVisitorFactory::class.java,
+            InstrumentationScope.ALL,
+        ) {}
     }
 }
 

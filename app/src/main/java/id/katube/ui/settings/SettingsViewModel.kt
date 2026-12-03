@@ -55,6 +55,12 @@ class SettingsViewModel @Inject constructor(
     val subtitleMode: StateFlow<String> = preferencesRepository.subtitleMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Otomatis")
 
+    val subtitleTextSize: StateFlow<String> = preferencesRepository.subtitleTextSize
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Normal")
+
+    val subtitleStyleMode: StateFlow<String> = preferencesRepository.subtitleStyleMode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Gelap")
+
     val backgroundPlayMode: StateFlow<String> = preferencesRepository.backgroundPlayMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Selalu aktif")
 
@@ -136,6 +142,18 @@ class SettingsViewModel @Inject constructor(
     fun setSubtitleMode(mode: String) {
         viewModelScope.launch {
             preferencesRepository.setSubtitleMode(mode)
+        }
+    }
+
+    fun setSubtitleTextSize(size: String) {
+        viewModelScope.launch {
+            preferencesRepository.setSubtitleTextSize(size)
+        }
+    }
+
+    fun setSubtitleStyleMode(style: String) {
+        viewModelScope.launch {
+            preferencesRepository.setSubtitleStyleMode(style)
         }
     }
 

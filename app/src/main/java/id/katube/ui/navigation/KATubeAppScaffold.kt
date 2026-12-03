@@ -56,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import id.katube.core.util.safeStartActivity
 import androidx.media3.common.util.UnstableApi
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -148,7 +149,6 @@ fun KATubeAppScaffold(
             }
         }
     }
-
 
     // Tentukan judul untuk TopAppBar
     val topBarTitle = when (currentRoute) {
@@ -245,6 +245,7 @@ fun KATubeAppScaffold(
                         val qIdx = mainViewModel.playerController.queue.value.indexOfFirst { it.id == videoId }
                         if (qIdx >= 0) mainViewModel.playerController.setCurrentIndex(qIdx)
                         mainViewModel.playerController.prepareForNewVideo(videoId)
+                        mainViewModel.playerController.showMiniPlayer()
                         navController.navigate(Screen.Watch.createRoute(videoId)) {
                             popUpTo(Screen.Watch.route) { inclusive = true }
                             launchSingleTop = true
@@ -259,6 +260,7 @@ fun KATubeAppScaffold(
                         val qIdx = mainViewModel.playerController.queue.value.indexOfFirst { it.id == videoId }
                         if (qIdx >= 0) mainViewModel.playerController.setCurrentIndex(qIdx)
                         mainViewModel.playerController.prepareForNewVideo(videoId)
+                        mainViewModel.playerController.showMiniPlayer()
                         navController.navigate(Screen.Watch.createRoute(videoId)) {
                             popUpTo(Screen.Watch.route) { inclusive = true }
                             launchSingleTop = true
@@ -276,6 +278,7 @@ fun KATubeAppScaffold(
                         val qIdx = mainViewModel.playerController.queue.value.indexOfFirst { it.id == videoId }
                         if (qIdx >= 0) mainViewModel.playerController.setCurrentIndex(qIdx)
                         mainViewModel.playerController.prepareForNewVideo(videoId)
+                        mainViewModel.playerController.showMiniPlayer()
                         navController.navigate(Screen.Watch.createRoute(videoId)) {
                             popUpTo(Screen.Watch.route) { inclusive = true }
                             launchSingleTop = true
@@ -294,6 +297,7 @@ fun KATubeAppScaffold(
                         val qIdx = mainViewModel.playerController.queue.value.indexOfFirst { it.id == videoId }
                         if (qIdx >= 0) mainViewModel.playerController.setCurrentIndex(qIdx)
                         mainViewModel.playerController.prepareForNewVideo(videoId)
+                        mainViewModel.playerController.showMiniPlayer()
                         navController.navigate(Screen.Watch.createRoute(videoId)) {
                             popUpTo(Screen.Watch.route) { inclusive = true }
                             launchSingleTop = true
@@ -316,7 +320,10 @@ fun KATubeAppScaffold(
                             popUpTo(Screen.Watch.route) { inclusive = true }
                             launchSingleTop = true
                         }
-                    }
+                    },
+                    onChannelClick = { channelId ->
+                        navController.navigate(Screen.Channel.createRoute(channelId))
+                    },
                 )
             }
             composable(Screen.Settings.route) {
@@ -356,8 +363,10 @@ fun KATubeAppScaffold(
                 }
             ) { backStackEntry ->
                 val videoId = backStackEntry.arguments?.getString("videoId").orEmpty()
+                val activity = androidx.compose.ui.platform.LocalContext.current as? androidx.activity.ComponentActivity
                 WatchScreen(
                     videoId = videoId,
+                    viewModel = if (activity != null) androidx.hilt.navigation.compose.hiltViewModel(activity) else androidx.hilt.navigation.compose.hiltViewModel(),
                     onNavigateBack = {
                         mainViewModel.playerController.showMiniPlayer()
                         if (!navController.popBackStack()) {
@@ -367,11 +376,6 @@ fun KATubeAppScaffold(
                     onRelatedVideoClick = { relatedId ->
                         val qIdx = mainViewModel.playerController.queue.value.indexOfFirst { it.id == relatedId }
                         if (qIdx >= 0) mainViewModel.playerController.setCurrentIndex(qIdx)
-                        mainViewModel.playerController.prepareForNewVideo(relatedId)
-                        navController.navigate(Screen.Watch.createRoute(relatedId)) {
-                            popUpTo(Screen.Watch.route) { inclusive = true }
-                            launchSingleTop = true
-                        }
                     },
                     onChannelClick = { channelId ->
                         mainViewModel.playerController.showMiniPlayer()
@@ -431,7 +435,7 @@ fun KATubeAppScaffold(
 
     if (showNotificationsSheet) {
         val context = androidx.compose.ui.platform.LocalContext.current
-        ModalBottomSheet(
+        id.katube.ui.components.KATubeModalBottomSheet(
             onDismissRequest = { showNotificationsSheet = false },
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
@@ -511,7 +515,10 @@ fun KATubeAppScaffold(
                             androidx.compose.material3.Button(
                                 onClick = {
                                     showNotificationsSheet = false
-                                    context.startActivity(android.content.Intent(context, id.katube.ui.auth.GoogleLoginActivity::class.java))
+                                    context.safeStartActivity(
+                                        android.content.Intent(context, id.katube.ui.auth.GoogleLoginActivity::class.java),
+                                        fallbackToast = "Tidak dapat membuka halaman login",
+                                    )
                                 },
                                 colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                                     containerColor = Gold,

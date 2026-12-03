@@ -30,7 +30,7 @@ class PlaylistViewModel @Inject constructor(
     val playerController: PlayerController,
 ) : ViewModel() {
 
-    private val playlistId: String = checkNotNull(savedStateHandle["playlistId"])
+    private val playlistId: String = savedStateHandle.get<String>("playlistId").orEmpty()
 
     private val _uiState = MutableStateFlow<PlaylistUiState>(PlaylistUiState.Loading)
     val uiState: StateFlow<PlaylistUiState> = _uiState.asStateFlow()
@@ -41,7 +41,7 @@ class PlaylistViewModel @Inject constructor(
 
     private fun sanitizePlaylist(playlist: PlaylistItem): PlaylistItem {
         val cleanVideos = playlist.videos
-            .filter { it.id.length == 11 && !it.id.startsWith("RD") && !it.isMix }
+            .filter { it.isPureSingleVideo(allowPlaylistId = playlist.id) }
             .map { it.copy(isMix = false, playlistId = null) }
         return playlist.copy(videos = cleanVideos)
     }
@@ -121,7 +121,13 @@ class PlaylistViewModel @Inject constructor(
     fun playAt(index: Int) {
         val playlist = (_uiState.value as? PlaylistUiState.Success)?.playlist ?: return
         if (index in playlist.videos.indices) {
-            playerController.setPlaylistQueue(playlist, startIndex = index)
+            // Cari index yang tepat di playlist SETELAH sanitasi (filter video tidak valid)
+            // karena setPlaylistQueue() akan menghilangkan video non-valid, sehingga index asli bisa geser!
+            val targetVideoId = playlist.videos[index].id
+            val cleanVideos = sanitizePlaylist(playlist).videos
+            val cleanIndex = cleanVideos.indexOfFirst { it.id == targetVideoId }
+                .coerceAtLeast(0)
+            playerController.setPlaylistQueue(playlist, startIndex = cleanIndex)
         }
     }
 

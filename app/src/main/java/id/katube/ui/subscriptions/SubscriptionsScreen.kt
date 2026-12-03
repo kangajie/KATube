@@ -50,18 +50,19 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import id.katube.core.util.safeStartActivity
+import id.katube.ui.components.KATubePullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -107,19 +108,22 @@ fun SubscriptionsScreen(
 
     val gridState = rememberLazyGridState()
 
-    // Pull-to-refresh setup
-    val pullToRefreshState = rememberPullToRefreshState()
-    LaunchedEffect(pullToRefreshState.isRefreshing) {
-        if (pullToRefreshState.isRefreshing) {
-            viewModel.refreshSuspend()
-            pullToRefreshState.endRefresh()
+    // Pull-to-refresh setup (Material3 1.3 PullToRefreshBox)
+    var isRefreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(isRefreshing) {
+        if (isRefreshing) {
+            try {
+                viewModel.refreshSuspend()
+            } finally {
+                isRefreshing = false
+            }
         }
     }
 
     // Auto-sync data saluran langganan saat tab Langganan dibuka
     LaunchedEffect(Unit) {
         if (isLoggedIn) {
-            viewModel.sync()
+            viewModel.sync(force = false)
         }
     }
 
@@ -131,16 +135,16 @@ fun SubscriptionsScreen(
                 if (isLoggedIn && gridState.firstVisibleItemIndex > 0) {
                     gridState.animateScrollToItem(0)
                 } else {
-                    pullToRefreshState.startRefresh()
+                    isRefreshing = true
                 }
             }
         }
     }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .nestedScroll(pullToRefreshState.nestedScrollConnection),
+    KATubePullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = { isRefreshing = true },
+        modifier = modifier.fillMaxSize(),
     ) {
         if (isLoggedIn) {
             // TAMPILAN TERHUBUNG AKUN GOOGLE & YOUTUBE DENGAN GRID ADAPTIF SEMUA PERANGKAT
@@ -221,7 +225,7 @@ fun SubscriptionsScreen(
                                 }
                             }
                         }
-                    } else if (isSyncing) {
+                    } else if (isSyncing && subscribedChannels.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -309,7 +313,7 @@ fun SubscriptionsScreen(
                             Surface(
                                 shape = RoundedCornerShape(20.dp),
                                 color = Gold,
-                                modifier = Modifier.clickable { viewModel.sync() },
+                                modifier = Modifier.clickable { viewModel.sync(force = true) },
                             ) {
                                 Text(
                                     text = "Sinkronkan Sekarang",
@@ -329,19 +333,12 @@ fun SubscriptionsScreen(
         StatelessSubscriptionsView(
             onNavigateToSearch = onNavigateToSearch,
             onLoginClick = {
-                context.startActivity(Intent(context, GoogleLoginActivity::class.java))
+                context.safeStartActivity(
+                    Intent(context, GoogleLoginActivity::class.java),
+                    fallbackToast = "Tidak dapat membuka halaman login",
+                )
             },
             modifier = Modifier.fillMaxSize(),
-        )
-    }
-
-    // Indikator Pull to Refresh hanya muncul ketika user menarik layar atau sedang refresh
-    if (pullToRefreshState.isRefreshing || pullToRefreshState.progress > 0f) {
-        PullToRefreshContainer(
-            state = pullToRefreshState,
-            modifier = Modifier.align(Alignment.TopCenter),
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = Gold,
         )
     }
 }

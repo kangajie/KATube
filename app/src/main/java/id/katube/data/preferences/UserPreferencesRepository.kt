@@ -39,6 +39,8 @@ class UserPreferencesRepository @Inject constructor(
         val VIDEO_FORMAT = stringPreferencesKey("video_format")
         val AUDIO_FORMAT = stringPreferencesKey("audio_format")
         val SUBTITLE_MODE = stringPreferencesKey("subtitle_mode")
+        val SUBTITLE_TEXT_SIZE = stringPreferencesKey("subtitle_text_size")
+        val SUBTITLE_STYLE_MODE = stringPreferencesKey("subtitle_style_mode")
         val BACKGROUND_PLAY_MODE = stringPreferencesKey("background_play_mode")
         val RESUME_PLAYBACK = booleanPreferencesKey("resume_playback")
         val RESUME_CALL_INTERRUPT = booleanPreferencesKey("resume_call_interrupt")
@@ -126,6 +128,14 @@ class UserPreferencesRepository @Inject constructor(
 
     val subtitleMode: Flow<String> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.SUBTITLE_MODE] ?: "Otomatis"
+    }
+
+    val subtitleTextSize: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.SUBTITLE_TEXT_SIZE] ?: "Normal"
+    }
+
+    val subtitleStyleMode: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.SUBTITLE_STYLE_MODE] ?: "Gelap"
     }
 
     val backgroundPlayMode: Flow<String> = context.dataStore.data.map { preferences ->
@@ -223,6 +233,18 @@ class UserPreferencesRepository @Inject constructor(
     suspend fun setSubtitleMode(mode: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.SUBTITLE_MODE] = mode
+        }
+    }
+
+    suspend fun setSubtitleTextSize(size: String) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SUBTITLE_TEXT_SIZE] = size
+        }
+    }
+
+    suspend fun setSubtitleStyleMode(style: String) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SUBTITLE_STYLE_MODE] = style
         }
     }
 

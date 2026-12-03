@@ -24,8 +24,13 @@ import id.katube.R
 import id.katube.data.extractor.YouTubeRepository
 import id.katube.data.local.history.WatchHistoryDao
 import id.katube.data.local.history.WatchHistoryEntity
+import id.katube.data.model.VideoItem
 import id.katube.data.preferences.UserPreferencesRepository
+import id.katube.data.sync.YouTubeSyncRepository
+import id.katube.ui.search.SearchResultRanker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -47,6 +52,7 @@ class RecommendationNotificationManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val historyDao: WatchHistoryDao,
     private val repository: YouTubeRepository,
+    private val syncRepository: YouTubeSyncRepository,
     private val preferencesRepository: UserPreferencesRepository,
 ) {
 
@@ -56,6 +62,31 @@ class RecommendationNotificationManager @Inject constructor(
         const val ACTION_SHOW_RECOMMENDATION = "id.katube.action.SHOW_RECOMMENDATION"
         const val EXTRA_VIDEO_ID = "open_video_id"
         private var lastShownNotificationTime: Long = 0L
+        private val recentNotifiedIds = LinkedHashSet<String>()
+
+        /**
+         * Memilih satu video reguler (NON-Shorts, NON-Mix) yang paling baru dirilis dan
+         * cocok dengan query genre pengguna.
+         */
+        fun selectNotificationCandidate(
+            newestVideos: List<VideoItem>,
+            relevantVideos: List<VideoItem>,
+            query: String,
+            excludedIds: Set<String> = emptySet(),
+        ): VideoItem? {
+            val rankedRegularVideos = SearchResultRanker
+                .mergeAndRankNewest(newestVideos = newestVideos, relevantVideos = relevantVideos, query = query)
+                .filter { video ->
+                    video.id.isNotBlank() &&
+                        video.title.isNotBlank() &&
+                        !video.isShortVideo() &&
+                        !video.isMix &&
+                        video.isPureSingleVideo()
+                }
+
+            return rankedRegularVideos.firstOrNull { !excludedIds.contains(it.id) }
+                ?: rankedRegularVideos.firstOrNull()
+        }
     }
 
     private val notificationManager =
@@ -123,7 +154,11 @@ class RecommendationNotificationManager @Inject constructor(
             "religi" to 0,
             "gaming" to 0,
             "komedi" to 0,
-            "berita" to 0
+            "berita" to 0,
+            "teknologi" to 0,
+            "otomotif" to 0,
+            "olahraga" to 0,
+            "kuliner" to 0,
         )
 
         for (item in recentHistory) {
@@ -177,6 +212,31 @@ class RecommendationNotificationManager @Inject constructor(
             ) {
                 genreScores["berita"] = (genreScores["berita"] ?: 0) + 2
             }
+
+            if (text.contains("review") || text.contains("gadget") || text.contains("smartphone") ||
+                text.contains("laptop") || text.contains("android") || text.contains("iphone") ||
+                text.contains("teknologi") || text.contains("tutorial")
+            ) {
+                genreScores["teknologi"] = (genreScores["teknologi"] ?: 0) + 2
+            }
+
+            if (text.contains("motor") || text.contains("mobil") || text.contains("otomotif") ||
+                text.contains("modifikasi") || text.contains("balap") || text.contains("motogp")
+            ) {
+                genreScores["otomotif"] = (genreScores["otomotif"] ?: 0) + 2
+            }
+
+            if (text.contains("bola") || text.contains("timnas") || text.contains("sepak bola") ||
+                text.contains("badminton") || text.contains("olahraga") || text.contains("highlight")
+            ) {
+                genreScores["olahraga"] = (genreScores["olahraga"] ?: 0) + 2
+            }
+
+            if (text.contains("resep") || text.contains("masak") || text.contains("kuliner") ||
+                text.contains("mukbang") || text.contains("jajanan") || text.contains("makanan")
+            ) {
+                genreScores["kuliner"] = (genreScores["kuliner"] ?: 0) + 2
+            }
         }
 
         val topGenre = genreScores.filter { it.value > 0 }.maxByOrNull { it.value }?.key
@@ -189,6 +249,10 @@ class RecommendationNotificationManager @Inject constructor(
             "gaming" -> "gaming indonesia terbaru"
             "komedi" -> "video komedi lucu terbaru"
             "berita" -> "berita viral terkini"
+            "teknologi" -> "review gadget teknologi terbaru"
+            "otomotif" -> "review otomotif terbaru"
+            "olahraga" -> "highlight olahraga timnas terbaru"
+            "kuliner" -> "kuliner masak terbaru"
             else -> {
                 // Jika belum spesifik, gunakan artis/channel teratas atau topik video terakhir
                 val lastItem = recentHistory.firstOrNull()
@@ -222,13 +286,24 @@ class RecommendationNotificationManager @Inject constructor(
         } catch (_: Exception) {
             emptySet()
         }
+        val excludedIds = recentWatchedIds + recentNotifiedIds
 
-        val searchResult = repository.search(query)
-        val candidate = searchResult.getOrNull()?.firstOrNull { video ->
-            video.id.isNotEmpty() &&
-            !recentWatchedIds.contains(video.id) &&
-            video.title.isNotBlank()
-        } ?: searchResult.getOrNull()?.firstOrNull { it.id.isNotEmpty() && it.title.isNotBlank() }
+        val (newestVideos, relevantVideos) = coroutineScope {
+            val newestDeferred = async {
+                syncRepository.fetchNewestSearchVideos(query).getOrNull()?.videos.orEmpty()
+            }
+            val relevantDeferred = async {
+                repository.search(query).getOrNull().orEmpty()
+            }
+            newestDeferred.await() to relevantDeferred.await()
+        }
+
+        val candidate = selectNotificationCandidate(
+            newestVideos = newestVideos,
+            relevantVideos = relevantVideos,
+            query = query,
+            excludedIds = excludedIds,
+        )
 
         if (candidate == null) return@withContext false
 
@@ -269,11 +344,12 @@ class RecommendationNotificationManager @Inject constructor(
         )
 
         val channelTitle = if (candidate.uploaderName.isNotBlank()) candidate.uploaderName else "KATube"
+        val releaseBadge = candidate.uploadDateText?.takeIf { it.isNotBlank() } ?: "Baru dirilis"
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_katube) // Ikon resmi yang muncul di status bar atas (sejajar jam)
             .setContentTitle(candidate.title)
-            .setContentText("$channelTitle • Disarankan untuk Anda")
+            .setContentText("$channelTitle • $releaseBadge")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true) // Otomatis terhapus begitu diklik oleh pengguna
             .setContentIntent(pendingIntent)
@@ -292,6 +368,11 @@ class RecommendationNotificationManager @Inject constructor(
             notificationManager.notify(NOTIFICATION_ID, builder.build())
         }
         lastShownNotificationTime = System.currentTimeMillis()
+        recentNotifiedIds.add(candidate.id)
+        if (recentNotifiedIds.size > 50) {
+            val firstKey = recentNotifiedIds.firstOrNull()
+            if (firstKey != null) recentNotifiedIds.remove(firstKey)
+        }
 
         return@withContext true
     }

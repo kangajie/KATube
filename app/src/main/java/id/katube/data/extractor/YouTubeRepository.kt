@@ -2,6 +2,7 @@ package id.katube.data.extractor
 
 import id.katube.data.model.ChannelItem
 import id.katube.data.model.PlaylistItem
+import id.katube.data.model.SearchResultsBundle
 import id.katube.data.model.StreamBundle
 import id.katube.data.model.VideoItem
 
@@ -14,12 +15,17 @@ interface YouTubeRepository {
     /**
      * Mengambil daftar video trending di YouTube Indonesia.
      */
-    suspend fun getTrending(): Result<List<VideoItem>>
+    suspend fun getTrending(forceRefresh: Boolean = false): Result<List<VideoItem>>
 
     /**
      * Melakukan pencarian video di YouTube berdasarkan kata kunci.
      */
-    suspend fun search(query: String): Result<List<VideoItem>>
+    suspend fun search(query: String, forceRefresh: Boolean = false): Result<List<VideoItem>>
+
+    /**
+     * Melakukan pencarian gabungan YouTube yang mengembalikan channel relevan dan video.
+     */
+    suspend fun searchUnified(query: String, forceRefresh: Boolean = false): Result<SearchResultsBundle>
 
     /**
      * Mengambil saran kata kunci (autocomplete search suggestions).
@@ -37,6 +43,11 @@ interface YouTubeRepository {
      * Mengambil informasi channel YouTube.
      */
     suspend fun getChannel(channelIdOrUrl: String): Result<ChannelItem>
+
+    /**
+     * Mengambil halaman video berikutnya dari channel secara bertahap (progressive loading / infinite scroll).
+     */
+    suspend fun getMoreChannelVideos(channelIdOrUrl: String): Result<List<VideoItem>>
 
     /**
      * Mengambil informasi playlist YouTube.

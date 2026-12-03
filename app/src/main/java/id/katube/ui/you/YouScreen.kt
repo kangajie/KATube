@@ -90,10 +90,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import id.katube.core.util.safeStartActivity
+import id.katube.ui.components.KATubePullToRefreshBox
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -134,30 +133,33 @@ fun YouScreen(
     var showHistorySheet by remember { mutableStateOf(false) }
 
     val scrollState = rememberScrollState()
-    val pullToRefreshState = rememberPullToRefreshState()
+    var isRefreshing by remember { mutableStateOf(false) }
 
-    // Pull-to-refresh setup
-    LaunchedEffect(pullToRefreshState.isRefreshing) {
-        if (pullToRefreshState.isRefreshing) {
-            youViewModel.refreshSuspend()
-            pullToRefreshState.endRefresh()
+    // Pull-to-refresh setup (Material3 1.3 PullToRefreshBox)
+    LaunchedEffect(isRefreshing) {
+        if (isRefreshing) {
+            try {
+                youViewModel.refreshSuspend()
+            } finally {
+                isRefreshing = false
+            }
         }
     }
 
-    // Auto-sync data akun & koleksi saat tab Anda dibuka
+    // Auto-sync data akun & koleksi saat tab Anda dibuka (hanya jika data belum ada atau sudah lama)
     LaunchedEffect(Unit) {
         if (isLoggedIn) {
-            youViewModel.sync()
+            youViewModel.sync(force = false)
         }
     }
 
-    // Selalu ambil data riwayat terbaru dari YouTube saat aplikasi kembali aktif (real-time ON_RESUME)
+    // Ambil data riwayat terbaru dari YouTube saat aplikasi kembali aktif jika lebih dari 60 detik
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 if (isLoggedIn) {
-                    youViewModel.refreshHistory()
+                    youViewModel.refreshHistory(force = false)
                 }
             }
         }
@@ -175,16 +177,16 @@ fun YouScreen(
                 if (scrollState.value > 0) {
                     scrollState.animateScrollTo(0)
                 } else {
-                    pullToRefreshState.startRefresh()
+                    isRefreshing = true
                 }
             }
         }
     }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .nestedScroll(pullToRefreshState.nestedScrollConnection),
+    KATubePullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = { isRefreshing = true },
+        modifier = modifier.fillMaxSize(),
     ) {
         Box(
             modifier = Modifier
@@ -316,13 +318,6 @@ fun YouScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text(
-                        text = syncStatus,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (syncStatus.startsWith("Gagal")) MaterialTheme.colorScheme.error else Gold.copy(alpha = 0.8f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
             }
         } else {
@@ -334,7 +329,10 @@ fun YouScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 8.dp)
                     .clickable {
-                        context.startActivity(Intent(context, GoogleLoginActivity::class.java))
+                        context.safeStartActivity(
+                            Intent(context, GoogleLoginActivity::class.java),
+                            fallbackToast = "Tidak dapat membuka halaman login",
+                        )
                     },
             ) {
                 Row(
@@ -429,6 +427,7 @@ fun YouScreen(
                                     .width(140.dp)
                                     .clickable {
                                         mainViewModel.playerController.pendingPreviewItem = video
+                                        mainViewModel.playerController.showMiniPlayer()
                                         onVideoClick(video.id)
                                     },
                             ) {
@@ -582,7 +581,7 @@ fun YouScreen(
                             }
                         }
                     }
-                } else if (isSyncing) {
+                } else if (isSyncing && watchHistory.isEmpty()) {
                     Row(
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -788,21 +787,11 @@ fun YouScreen(
         }
     }
     }
-
-    // Indikator Pull to Refresh hanya muncul ketika user menarik layar atau sedang refresh
-    if (pullToRefreshState.isRefreshing || pullToRefreshState.progress > 0f) {
-        PullToRefreshContainer(
-            state = pullToRefreshState,
-            modifier = Modifier.align(Alignment.TopCenter),
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = Gold,
-        )
-    }
 }
 
     // Modal Bottom Sheet Detail Akun (Sesuai Referensi PDF Halaman 6 Kanan: "< Akun")
     if (showAccountSheet) {
-        ModalBottomSheet(
+        id.katube.ui.components.KATubeModalBottomSheet(
             onDismissRequest = { showAccountSheet = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
@@ -869,7 +858,10 @@ fun YouScreen(
                         .fillMaxWidth()
                         .clickable {
                             showAccountSheet = false
-                            context.startActivity(Intent(context, GoogleLoginActivity::class.java))
+                            context.safeStartActivity(
+                                Intent(context, GoogleLoginActivity::class.java),
+                                fallbackToast = "Tidak dapat membuka halaman login",
+                            )
                         }
                         .padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -946,7 +938,7 @@ fun YouScreen(
 
     // Modal Bottom Sheet Daftar Putar Saya
     if (showPlaylistsSheet) {
-        ModalBottomSheet(
+        id.katube.ui.components.KATubeModalBottomSheet(
             onDismissRequest = { showPlaylistsSheet = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
@@ -980,7 +972,7 @@ fun YouScreen(
 
                     if (isLoggedIn) {
                         IconButton(
-                            onClick = { youViewModel.sync() },
+                            onClick = { youViewModel.sync(force = true) },
                         ) {
                             if (isSyncing) {
                                 CircularProgressIndicator(
@@ -1033,7 +1025,10 @@ fun YouScreen(
                         Button(
                             onClick = {
                                 showPlaylistsSheet = false
-                                context.startActivity(Intent(context, GoogleLoginActivity::class.java))
+                                context.safeStartActivity(
+                                    Intent(context, GoogleLoginActivity::class.java),
+                                    fallbackToast = "Tidak dapat membuka halaman login",
+                                )
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Color.Black),
                             shape = RoundedCornerShape(24.dp),
@@ -1158,7 +1153,7 @@ fun YouScreen(
 
     // Modal Bottom Sheet Riwayat Tontonan Penuh (Semua riwayat, paling baru di atas)
     if (showHistorySheet) {
-        ModalBottomSheet(
+        id.katube.ui.components.KATubeModalBottomSheet(
             onDismissRequest = { showHistorySheet = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
@@ -1241,6 +1236,7 @@ fun YouScreen(
                                     .clickable {
                                         showHistorySheet = false
                                         mainViewModel.playerController.pendingPreviewItem = video
+                                        mainViewModel.playerController.showMiniPlayer()
                                         onVideoClick(video.id)
                                     }
                                     .padding(4.dp),

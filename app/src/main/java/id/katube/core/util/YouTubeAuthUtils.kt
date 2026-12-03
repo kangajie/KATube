@@ -20,14 +20,15 @@ object YouTubeAuthUtils {
         val effective = sapisid ?: sapisid3p ?: sapisid1p ?: return null
         val timestamp = System.currentTimeMillis() / 1000L
 
-        val hash = sha1Hex("$timestamp $effective $origin")
-        val sb = StringBuilder("SAPISIDHASH ${timestamp}_$hash")
+        // Header Authorization untuk YouTube InnerTube WAJIB selalu diawali dengan token "SAPISIDHASH"
+        val mainHash = sha1Hex("$timestamp $effective $origin")
+        val sb = StringBuilder("SAPISIDHASH ${timestamp}_$mainHash")
 
-        if (!sapisid1p.isNullOrBlank()) {
+        if (!sapisid1p.isNullOrBlank() && sapisid1p != effective) {
             val hash1p = sha1Hex("$timestamp $sapisid1p $origin")
             sb.append(" SAPISID1PHASH ${timestamp}_$hash1p")
         }
-        if (!sapisid3p.isNullOrBlank()) {
+        if (!sapisid3p.isNullOrBlank() && sapisid3p != effective) {
             val hash3p = sha1Hex("$timestamp $sapisid3p $origin")
             sb.append(" SAPISID3PHASH ${timestamp}_$hash3p")
         }
